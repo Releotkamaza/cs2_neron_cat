@@ -24,6 +24,16 @@ STYLE_TSHAPE = "T-образный"
 
 # Цвет обводки и её паддинг (дизайн-константы, не оффсеты)
 OUTLINE_COLOR = "#000000"
+
+# Кэш ЖИВОГО состояния (павн/зум/живь/лобби). Читалось каждый кадр:
+# ~8 чтений памяти на КАДР (~2000/с) ради почти неизменных данных.
+# TTL 40 мс - задержка незаметна.
+LIVE_TTL = 0.04
+_live_cache = {"ts": 0.0, "lp": 0, "lobby": False, "zoomed": False,
+               "alive": False}
+# Оффсет m_bHasMatchStarted из client_dll.json: резолвится один раз
+# (файл 200+ КБ, разбор ~1.5 мс - нельзя делать 25 раз в секунду).
+_has_started_off = None
 OUTLINE_PAD = 1
 
 # Игровая константа (канон fovchanger.SCOPE_FOV_MAX): FOV ниже - зум.
@@ -109,6 +119,13 @@ def _in_lobby_or_not_live(proc, client, off):
 
 
 def _resolve_has_match_started():
+    """Оффсет m_bHasMatchStarted. Файл client_dll.json - 200+ КБ и разбор
+    стоит ~1.5 мс; раньше он парсился заново на каждом обновлении живого
+    кэша (25 раз/с) прямо в кадровом потоке - заметные спайки. Кэшируем
+    навсегда: дамп меняется только перезапуском чита."""
+    global _has_started_off
+    if _has_started_off is not None:
+        return _has_started_off
     try:
         base = os.path.dirname(os.path.abspath(__file__))
         repo = os.path.abspath(os.path.join(base, ".."))
@@ -121,7 +138,10 @@ def _resolve_has_match_started():
                     fields = (jd.get("client.dll", {}).get("classes", {})
                               .get("C_CSGameRules", {}).get("fields") or {})
                     v = fields.get("m_bHasMatchStarted")
-                    return int(v) if v else 0
+                    off = int(v) if v else 0
+                    if off:
+                        _has_started_off = off
+                    return off
                 except:
                     pass
     except:
@@ -257,28 +277,36 @@ def draw_cfg(pme, processHandle, clientBaseAddress, Offsets, cfg):
             return
         o = Offsets.offset
 
-        lp = 0
-        try:
-            lp = memfuncs.ProcMemHandler.ReadPointer(
-                processHandle, clientBaseAddress + o.dwLocalPlayerPawn)
-        except Exception:
-            lp = 0
+        # Живое состояние - из кэша (TTL 40 мс).
+        _now = time.time()
+        c = _live_cache
+        if (_now - c["ts"]) >= LIVE_TTL:
+            c["ts"] = _now
+            _lp = 0
+            try:
+                _lp = memfuncs.ProcMemHandler.ReadPointer(
+                    processHandle, clientBaseAddress + o.dwLocalPlayerPawn)
+            except Exception:
+                _lp = 0
+            c["lp"] = _lp
+            _lobby = False
+            try:
+                _lobby = bool(_in_lobby_or_not_live(processHandle, clientBaseAddress, Offsets))
+            except Exception:
+                _lobby = False
+            c["lobby"] = _lobby
+            c["zoomed"] = _is_zoomed(processHandle, _lp, o) if _lp else False
+            c["alive"] = _alive(processHandle, _lp, o) if _lp else False
+        lp = c["lp"]
         if not lp:
             return
-
-        # Рисование: только вне зума, жив, и точка не имеет приоритета
-        # Не рисуем в лобби, рисуем только в матче (живы или нет - проверяем отдельно по жизни)
-        try:
-            if _in_lobby_or_not_live(processHandle, clientBaseAddress, Offsets):
-                return
-        except Exception:
-            pass
-        # Если живы - не рисуем в зуме
-        zoomed = _is_zoomed(processHandle, lp, o)
-        if zoomed and _alive(processHandle, lp, o):
+        # В лобби/не в матче - не рисуем (как раньше).
+        if c["lobby"]:
             return
-        # Ноускоп (снайперка без прицела): режим решает, что показать.
-        # "Кастомный" - этот крест; "Точка"/"Выкл" - крест молчит.
+        zoomed = c["zoomed"]
+        if zoomed and c["alive"]:
+            return
+
         if not zoomed and _noscope_no_crosshair(cfg, processHandle, clientBaseAddress, lp, o):
             return
 

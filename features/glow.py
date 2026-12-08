@@ -1,3 +1,4 @@
+# -*- coding: utf-8 -*-
 # Обводка персонажей (glow) в CS2: внешняя запись в CGlowProperty павна.
 #
 # Оффсеты берутся из дампа (output/client_dll.json, фоллбек: repo, ext):
@@ -12,25 +13,37 @@
 # read-modify-write затирал соседние поля, которые игра переписывает сама):
 #   m_iGlowType = 3 (светится постоянно), m_bGlowing = 1, m_iGlowTeam = 0,
 #   m_glowColorOverride + m_fGlowColor = цвет.
-# При выключении фичи — разовый проход очистки: свечение не «залипает»
-# на игроках до конца раунда.
 #
-# ПОЧЕМУ ЦИКЛ ТАКОЙ СЛОЖНЫЙ (борьба с мерцанием): CS2 гасит m_bGlowing=false
-# КАЖДЫЙ кадр своим glow-апдейтом, а рисует обводку позже в том же кадре.
-# Внешнему читу остаётся успеть переписать 1 обратно в окно «сброс → отрисовка»,
-# поэтому горячий путь максимально дешёвый:
-#   * список павнов пересобирается редко (REPAWN_REFRESH): полный обход — это
-#     ~148 чтений = 0.54 мс на ЭТОЙ машине, каждый пасс так нельзя;
-#   * hp/team читаются раз в HP_REFRESH и кэшируются;
-#   * в установившемся режиме на павна уходит ОДНА запись 1 байта (флаг),
-#     остальные поля переписываются только при смене цвета/типа.
-# Замеры (та же машина): ReadPointer 3.7 мкс, WriteBytes 8.1 мкс (сырой
-# WriteProcessMemory 5.3 мкс), sleep(0.0002) при таймере 0.5 мс -> ~0.6 мс.
+# v9 (двойная обводка): два воркера (lane 0/1) пишут разнородные по
+# слоту контроллера (i & 1) павны ПАРALLELNO. CS2 глобально сбрасывает
+# m_iGlowType/m_bGlowing
+# ~5 раз/с "одновременно для всех"; с одним писателем до ближайшей
+# перезаписи каждого павна = длина "тёмного окна", которое игра успевает
+# отрисовать (остаточное мерцание, см. glow.md v8.7/v8.8). Два писателя,
+# работающие с собственными темпами, гасят общее тёмное окно в 2 раза
+# (шанс, что и первый, и второй писатель окажутся в своём темпе в
+# интервале ~1 кадр, стремится к нулю).
+#
+# Тела (корпуса) не светятся: павны с m_iHealth<=0 или m_lifeState!=256
+# исключаются из списка. При смене карты/раунда освобождаются слоты
+# с телами, которые ещё светились - при пересборке списка "пропавшие из
+# списка" павны с показываемой обводкой разово снимаются (_iter_pawns diff).
+#
+# При ВЫКЛЮЧЕНИИ обводки снимается ВСЯ обводка, включая трупы: полный
+# проход по списку контроллеров БЕЗ фильтров жизни/HP (корпуса тоже были
+# залиты, и их слоты сейчас освобождаются - без якорного чтения они
+# ушли бы в чужую память). Два прохода с паузой 0.15 c между ними: игра
+# может отрисовать один сброс ещё до нашего второго. Пишутся ВСЕ
+# glow-поля (m_iGlowType, m_bGlowing, m_glowColorOverride, m_fGlowColor).
 import ctypes
 import json
 import os
+import math
 import struct
 import time
+
+from functions import buildcheck
+import threading
 
 from functions import logutil
 from functions import memfuncs
@@ -50,19 +63,24 @@ MAX_VALID_PTR = 0x7FFFFFFFFFFF
 GLOW_TYPE = 3              # CS2: 3 = светится ПОСТОЯННО (0=никогда, 1=когда
                            # используется, 2=когда на него смотрят)
 LIFESTATE_ALIVE = 256      # m_lifeState живого павна (константа из esp/core.py)
-# Сна в горячем цикле НЕТ (v8.11, решение юзера): цикл упирается только в работу
-# пасса (замер: 0.08 мс на 11 павнов => десятки тысяч пассов/с, одно ядро CPU).
-# Темп здесь критичен: CS2 сам гасит m_iGlowType/m_bGlowing ~5 раз/с, и длина
-# «тёмного окна» (мерцание) = задержка до следующей перезаписи; sleep(0.0005)
-# на деле спит 1-2 мс и при 5 противниках мерцание было видно (живой тест 14.10).
 REPAWN_REFRESH = 0.25      # пересбор/перевалидация списка павнов (обход ~150
                            # чтений): заодно ловит переиспользованные слоты
+# ANTI-PHASE: два воркера (lane 0/1) делают полный обход в РАЗНЫХ фазах
+# (REPAWN_PHASE = полпериода), чтобы их ~2ms read-проходы не совпали.
+# Глобальный сброс свечения игры касается ВСЕХ павнов; если оба обхода
+# идут одновременно, все павны темнеют ~2ms. С разницей в фазе тёмное
+# окно в худшем случае накрывает только ОДИН lane - "полное отсутствие
+# мигания". Период у обоих остаётся REPAWN_REFRESH.
+REPAWN_PHASE = REPAWN_REFRESH / 2.0
 HP_REFRESH = 0.15          # кэш hp/team/lifeState на павна
 TEAM_T = 2                 # m_iTeamNum: Т
 TEAM_CT = 3                # m_iTeamNum: КТ
 T_COLOR = "#FF6A1A"        # режим Team: Т - оранжевый
 CT_COLOR = "#4DA2FF"       # режим Team: КТ - синий
 OPTS_REFRESH = 0.1         # кэш настроек: Manager-IPC в мс-цикле запрещён
+
+CLEAR_PASS_PAUSE = 0.15    # пауза между двумя проходами снятия при выключении
+                           # обводки: даём игре отрисовать "между ними"
 
 _REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -135,43 +153,77 @@ def _read_bytes(process, address, count):
 
 
 # Быстрая запись через WriteProcessMemory напрямую - самый частый вызов в
-# воркере. Замер на этой машине: 5.3 мкс против 8.1 мкс у pymem.WriteBytes.
-#
-# ЗАМЕРЫ 13.10 (живой CS2, bench_cs2_hotwrite.py, идемпотентно): холодная своя
-# страница 4 мкс за запись, а ГОРЯЧАЯ страница павна (её игра трогает сама)
-# 14-18 мкс за вызов; пять точечных полей = 84 мкс, блок-RMW (1 чтение + 1
-# запись диапазона) = 20 мкс, чтение того же блока = 2.8 мкс. В живой игре на
-# реальной карте те же записи дороже ещё в разы (в логах воркера пасс с 45
-# записей стоил 100-190 мс против 10 мс на аим-карте). Отсюда правило горячего
-# пути: ОДНО чтение на павна за пасс и запись ТОЛЬКО тех диапазонов, которые
-# игра реально погасила (обычно - ни одной записи).
-# Буфер один: воркер однопоточный. False -> вызывающий пишет через memfuncs.
+# воркере. Один буфер на ПОТОК (thread-local): с v9 в системе до 2 воркеров
+# (lane 0/1), и на каждый свой _WBUF - иначе два потока затёрли бы друг
+# друга в одном куч-буфере.
 _WPM = ctypes.windll.kernel32.WriteProcessMemory
 _WPM.argtypes = (ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
                  ctypes.c_size_t, ctypes.POINTER(ctypes.c_size_t))
 _WPM.restype = ctypes.c_int
 _WPM_DONE = ctypes.c_size_t(0)
 _WBUF_SIZE = 256
-_WBUF = ctypes.create_string_buffer(_WBUF_SIZE)
-_WBUF_PTR = ctypes.cast(_WBUF, ctypes.c_void_p)
+_tls = threading.local()
+
+
+def _wbuf_ptr():
+    buf = getattr(_tls, "wbuf", None)
+    if buf is None:
+        buf = ctypes.create_string_buffer(_WBUF_SIZE)
+        _tls.wbuf = buf
+        _tls.wbuf_ptr = ctypes.cast(buf, ctypes.c_void_p)
+    return _tls.wbuf, _tls.wbuf_ptr
 
 
 def _write_raw(handle, address, payload):
     if not handle or len(payload) > _WBUF_SIZE or not _valid_ptr(address):
         return False
     try:
-        ctypes.memmove(_WBUF, payload, len(payload))
-        return bool(_WPM(handle, ctypes.c_void_p(address), _WBUF_PTR,
-                         len(payload), ctypes.byref(_WPM_DONE)))
+        buf, ptr = _wbuf_ptr()
+        ctypes.memmove(buf, payload, len(payload))
+        return bool(_WPM(handle, ctypes.c_void_p(address), ptr,
+                          len(payload), ctypes.byref(_WPM_DONE)))
     except Exception:
         return False
 
 
-def _desired_map(r, g, b, rel):
-    """Желаемое состояние свечения как {относительный оффсет: байты}.
+def _check_glow_layout(raw, lo, props):
+    """Похожа ли раскладка CGlowProperty на ожидаемую?
 
-    Набор полей свечения словарём: по нему горячий путь сравнивает
-    прочитанный блок с желаемым и пишет только разошедшееся."""
+    В дампах cs2-dumper НЕТ типов полей, а при смене сборки оффсеты съезжают
+    (проверено по краш-дампам: C_CSPlayerPawn разъехался на 48 байт). Если
+    m_bGlowing не 0/1 или m_iGlowType вне 0..8 - раскладка чужая, и запись
+    бьёт в чужие поля -> порча игровых структур -> краш клиента.
+    Тогда НЕ пишем вовсе (фича отключается)."""
+    try:
+        off_b = int(props.get("m_bGlowing", -1))
+        off_t = int(props.get("m_iGlowType", -1))
+        if off_b < 0 or off_t < 0:
+            return True
+        i_b = off_b - lo
+        i_t = off_t - lo
+        if i_b < 0 or i_b >= len(raw):
+            return False
+        if i_t < 0 or i_t + 4 > len(raw):
+            return False
+        if raw[i_b] not in (0, 1):
+            return False
+        t = struct.unpack_from("<i", raw, i_t)[0]
+        if t < 0 or t > 8:
+            return False
+        off_c = int(props.get("m_fGlowColor", -1))
+        if off_c >= 0:
+            i_c = off_c - lo
+            if 0 <= i_c and i_c + 12 <= len(raw):
+                fr, fg, fb = struct.unpack_from("<fff", raw, i_c)
+                if not all(math.isfinite(v) for v in (fr, fg, fb)):
+                    return False
+        return True
+    except Exception:
+        return True
+
+
+def _desired_map(r, g, b, rel):
+    """Желаемое состояние свечения как {относительный оффсет: байты}."""
     want = {}
     for name, raw in (
         ("m_iGlowType", struct.pack("<i", GLOW_TYPE)),
@@ -207,18 +259,13 @@ def _put(process, handle, address, payload):
 def _sync_glow(process, handle, base, lo, raw, want, drift=None, anchor=None):
     """Привести прочитанный блок CGlowProperty к желаемому состоянию.
 
-    `raw` - байты блока, начинающегося с `base + lo`; `want` - {оффсет: байты}
-    (оффсеты те же, что в `raw`). Пишем ТОЛЬКО разошедшиеся поля: одно поле -
-    один вызов, несколько - один блок-вызов на общий диапазон. Отсутствие
-    расхождений = ни одной записи (обычный случай: игра наше свечение не гасит).
-    Необязательный `drift` (словарь) считает, какие поля и сколько раз пришлось
-    чинить - им пользуются пробы; в рабочем цикле он не нужен. Необязательный
-    `anchor` - (slot_addr, pawn): список павнов пересобирается раз в
-    REPAWN_REFRESH, за это время слот мог освободиться/переиспользоваться, и
-    запись ушла бы в чужую память (тот самый вылет 13.10), поэтому ПЕРЕД записью
-    перечитываем ячейку списка и пишем только если там всё ещё наш павн. Сверка
-    стоит одно чтение указателя и только когда есть что писать. Возвращает число
-    сделанных вызовов записи или None, если запись не прошла (павн отвалился)."""
+    Пишем ТОЛЬКО разошедшиеся поля: одно поле - один вызов, несколько -
+    один блок-вызов на общий диапазон. Отсутствие расхождений = ни одной
+    записи (обычный случай: игра наше свечение не гасит). `anchor` -
+    (slot_addr, pawn): перед записью перечитываем ячейку списка и пишем
+    только если там всё ещё наш павн (защита от переиспользованного слота).
+    Возвращает число сделанных вызовов записи или None, если запись не
+    прошла (павн отвалился)."""
     patch = []
     for off, payload in sorted(want.items()):
         cur = raw[off - lo:off - lo + len(payload)]
@@ -277,10 +324,9 @@ def _glow_color(mode, hp, team, is_enemy, c_enemy, c_ally):
     """Цвет для режима.
 
     ВАЖНО про режим Team: цвет выбирается ЖЁСТКО по номеру команды
-    (Т=2 -> оранжевый, КТ=3 -> синий), а НЕ по «враг/союзник». Прошлая версия
-    брала оранжевый для врага и синий для союзника, поэтому у играющего за Т
-    цвета менялись местами: свои (Т) светились синим, враги (КТ) - оранжевым.
-    """
+    (Т=2 -> оранжевый, КТ=3 -> синий), а НЕ по «враг/союзник». Прошлая
+    версия брала оранжевый для врага и синий для союзника, поэтому у
+    играющего за Т цвета менялись местами."""
     if mode == "Health":
         return _health_color(hp)
     if mode == "Custom":
@@ -289,15 +335,11 @@ def _glow_color(mode, hp, team, is_enemy, c_enemy, c_ally):
         return _color_hex_to_rgbf(CT_COLOR)
     if team == TEAM_T:
         return _color_hex_to_rgbf(T_COLOR)
-    # team 0/1 (наблюдатель/не назначен) - старая логика «враг/союзник»
     return _color_hex_to_rgbf(T_COLOR if is_enemy else CT_COLOR)
 
 
 def _rgba_u32(r, g, b, a=1.0):
-    """Source-2 Color: в памяти байты [R, G, B, A], т.е. u32 = A<<24|B<<16|G<<8|R.
-
-    ВАЖНО про байт-порядок: прошлая версия собирала A<<24|R<<16|G<<8|B, т.е.
-    в памяти лежало [B, G, R, A] - красный и синий менялись местами."""
+    """Source-2 Color: в памяти байты [R, G, B, A], т.е. u32 = A<<24|B<<16|G<<8|R."""
     try:
         r = max(0, min(255, int(round(float(r) * 255))))
         g = max(0, min(255, int(round(float(g) * 255))))
@@ -318,11 +360,7 @@ def _find_dump_dir():
 
 
 def _load_glow_offsets():
-    """(m_Glow, {поле CGlowProperty: относительный оффсет}).
-
-    m_Glow лежит в C_BaseModelEntity (базовый класс павна), сами поля
-    свечения — в CGlowProperty. Оба класса есть в любом свежем дампе
-    cs2-dumper, так что хардкод не нужен и не может протухнуть."""
+    """(m_Glow, {поле CGlowProperty: относительный оффсет})."""
     d = _find_dump_dir()
     if not d:
         return 0, {}
@@ -339,25 +377,20 @@ def _load_glow_offsets():
 
 
 def _iter_pawns(process, entity_list, local_pawn, o_m_glow, o_h_player_pawn,
-                o_life=0, o_scene=0, o_health=0):
+                o_life=0, o_scene=0, o_health=0, lane=None):
     """[(pawn, glow_base, slot_addr)] по списку контроллеров - тот же проход,
     что в ESP.
 
-    Павн ВАЛИДИРУЕТСЯ до попадания в список: пишем мы по `pawn + m_Glow`, а
-    `m_hPlayerPawn` есть у любой сущности, поэтому сам по себе разбор handle
-    гарантией не является. Слот может быть освобождён или переиспользован -
-    тогда запись glow-полей уходит в чужую память (порча, вылет CS2; именно
-    это случилось на живом тесте 13.10). Фильтр - как в features/esp/core.py
-    (проверен на живых картах): жив (life_state == 256), есть модель
-    (m_pGameSceneNode != 0), hp > 0.
-
-    `slot_addr` - адрес ячейки списка сущностей, где лежит сам павн. Обход
-    дорогой (кэш живёт REPAWN_REFRESH), за это время слот может освободиться/
-    переиспользоваться, поэтому ПЕРЕД записью воркер перечитывает этот адрес и
-    сверяет с павном (`anchor` у `_sync_glow`/`_clear_glow`), а не пишет вслепую.
-
-    Вынесено на уровень модуля, чтобы проверялось пробой без игры
-    (подменой ProcMemHandler на фейковую память)."""
+    Павн ВАЛИДИРУЕТСЯ до попадания в список (life_state==256, m_pGameSceneNode,
+    m_iHealth>0) - писать в освобождённый/переиспользованный слот нельзя.
+    `lane` - фильтр (i & 1) == lane, где i - индекс слота контроллера (1..127):
+    два воркера (lane 0/1) пишут павны чередующихся слотов по отдельности,
+    чтобы "тёмное окно" глобального сброса игры (m_iGlowType=0) не накрывало
+    ВСЕХ павнов на одном темпе. (НЕ pawn & 1: указатели 64-битной хипы
+    выровнены >= 8 и тот бит всегда 0 - lane=1 ничего не брал.)
+    `slot_addr` - адрес ячейки списка, где лежит сам павн: перед записью
+    перечитываем этот адрес (anchor) и пишем только если там всё ещё наш павн.
+    Вынесено на уровень модуля - проверяется пробой без игры (фейк-память)."""
     out = []
     list_entry = _read_ptr(process, entity_list + ENT_IDENTITY)
     if not list_entry:
@@ -384,16 +417,21 @@ def _iter_pawns(process, entity_list, local_pawn, o_m_glow, o_h_player_pawn,
         pawn = _read_ptr(process, slot)
         if not pawn or pawn == local_pawn:
             continue
+        # Тела не светятся: m_iHealth<=0 или m_lifeState!=256 - мимо.
         if o_life and _read_int_stable(process, pawn + o_life, -1) != LIFESTATE_ALIVE:
             continue
         if o_health and _read_int_stable(process, pawn + o_health, 0) <= 0:
             continue
         if o_scene and not _read_ptr(process, pawn + o_scene):
             continue
-        # m_Glow - ВСТРОЕННАЯ CGlowProperty (88 байт; в дампе следующее поле
-        # C_BaseModelEntity - m_flGlowBackfaceMult = 3560+88). Разыменовывать
-        # НЕЛЬЗЯ: раньше тут читался указатель из первых 8 байт структуры
-        # (обычно 0) -> павн молча отбрасывался и обводки не было вообще.
+        # ЛАЙН-СПЛИТ по слоту контроллера (i & 1), НЕ по pawn. Указатель
+        # pawn в 64-битной хипе выровнен >= 8, поэтому (pawn & 1) ВСЕГДА 0 и
+        # lane=1 павнов не брал вовсе - два воркера схлопывались в одного
+        # писателя и "тёмное окно" не дробилось. Индекс слота i (1..SCAN_MAX)
+        # детерминирован, ~50/50 и стабилен при пересборке (pawn может
+        # смениться, слот - нет).
+        if lane is not None and (i & 1) != lane:
+            continue
         base = pawn + o_m_glow
         if not _valid_ptr(base):
             continue
@@ -401,12 +439,15 @@ def _iter_pawns(process, entity_list, local_pawn, o_m_glow, o_h_player_pawn,
     return out
 
 
-def _clear_glow(process, base, rel, anchor=None):
-    """Снять свечение (при выключении фичи и на мёртвых).
+def _clear_glow_full(process, base, rel, anchor=None):
+    """Снять свечение ПОЛНОСТЬЮ (все поля, включая color-override) - используется
+    при выключении фичи и на телах. Пишем m_iGlowType=0, m_bGlowing=0,
+    m_glowColorOverride=0: игра может сама поднять m_bGlowing (например,
+    "эффект засвета" в конце раунда), а у нас override записан - обводка
+    "залипает" до конца раунда. Сброс всех трёх = полное отключение.
 
-    `anchor` - (slot_addr, pawn): та же защита, что в `_sync_glow` (перед
-    записью проверяем, что слот всё ещё наш); по устаревшему списку в чужой
-    освобождённый объект не пишем. Возвращает False, если проверка не прошла."""
+    `anchor` - та же защита от переиспользованного слота, что в _sync_glow.
+    Возвращает False, если проверка не прошла."""
     if anchor is not None and _read_ptr(process, anchor[0]) != anchor[1]:
         return False
 
@@ -416,15 +457,63 @@ def _clear_glow(process, base, rel, anchor=None):
 
     w(rel.get("m_bGlowing", -1), b"\x00")
     w(rel.get("m_iGlowType", -1), struct.pack("<i", 0))
+    # ВАЖНО: m_glowColorOverride - флаг "цвет задаёт пользователь"; если
+    # оставить его 1 при снятии обводки, игра сама может поднять m_bGlowing
+    # (e.g., effectOfKill), и павн засветится нашим записанным цветом -
+    # "обводка не выключается полностью". Сбрасываем в 0.
+    w(rel.get("m_glowColorOverride", -1), struct.pack("<I", 0))
     return True
 
 
-def GlowThreadFunction(Options, Offsets):
-    # Раньше здесь поднималась гранулярность системного таймера Windows
-    # (timeBeginPeriod(1) + NtSetTimerResolution(0.5 мс)) - под sleep(0.0005) в
-    # горячем цикле. С v8.11 сна в цикле нет (турбо безусловно), поэтому блок
-    # удалён: он опускал разрешение таймера во всём процессе, а пользы не давал.
 
+
+def clear_all_glow_on_exit(process, client, o_m_glow, o_ent, o_lp, o_hpp,
+                           o_life=0, o_scene=0, o_health=0, props=None):
+    """Публичный API для main.py::_restore_game_state при ВЫХОДЕ из чита.
+
+    Glow-воркеры к этому моменту уже terminate()-ты, но их последние
+    WPM-записи "glow ON" (m_bGlowing=1, m_iGlowType=3, m_glowColorOverride=1)
+    остались на каждом павне - игра продолжала бы светить после закрытия
+    чита. Снимаем ВСЕ поля свечения со ВСЕХ павнов (БЕЗ corpse-фильтра и
+    БЕЗ lane-фильтра: и трупы, и павны обоих lane-списков). Два прохода
+    с паузой - игра отрисует "между ними" (та же логика, что disable-ветка
+    внутри воркера, но извне). Без anchor (slot_addr, pawn): павны к концу
+    сессии стабильны. Возвращает число павнов, на которых снято."""
+    # Auto-load only when the caller did NOT provide the data.
+    # (main.py passes o_m_glow=0, props=None - auto-load is correct.
+    # A unit test or future caller may pass explicit props - trust them.)
+    if o_m_glow == 0 or props is None:
+        _m, _props = _load_glow_offsets()
+        o_m_glow = o_m_glow or _m
+        if props is None:
+            props = _props
+    if o_m_glow == 0:
+        # Can't target the glow property without its absolute offset.
+        return 0
+    local_pawn = _read_ptr(process, client + o_lp) if o_lp else 0
+    entity_list = _read_ptr(process, client + o_ent) if o_ent else 0
+    if not local_pawn or not entity_list:
+        return 0
+    total = 0
+    for pass_n in (1, 2):
+        allp = _iter_pawns(process, entity_list, local_pawn, o_m_glow,
+                           o_hpp, o_life=0, o_scene=0, o_health=0,
+                           lane=None)
+        for _pawn, base, slot in allp:
+            if _clear_glow_full(process, base, props, (slot, _pawn)):
+                total += 1
+        if pass_n == 1:
+            time.sleep(CLEAR_PASS_PAUSE)
+    return total
+
+
+def GlowThreadFunction(Options, Offsets, lane: int = 0):
+    """Один из двух писателей обводки (lane = слот контроллера i & 1). Два
+    процесса (lane 0 и
+    lane 1) запущены main.py: каждый пишет свою половину павнов, дробя
+    "тёмное окно" глобального сброса на два независимых темпа. При выключении
+    фичи ОБА процесса выполняют полный проход снятия со ВСЕХ павнов (в т.ч.
+    тела), каждый за два прохода с паузой, чтобы игра отрисовала "между ними"."""
     connector = ProcessConnector("cs2.exe", modules=["client.dll"])
     off = Offsets.offset
 
@@ -449,10 +538,6 @@ def GlowThreadFunction(Options, Offsets):
     R_IGL = props.get("m_iGlowType", -1)
     R_BGL = props.get("m_bGlowing", -1)
 
-    # Один диапазон CGlowProperty, с которым работает горячий путь: от младшего
-    # нашего поля (m_fGlowColor) до КОНЦА старшего (m_bGlowing, 1 байт). Размеры
-    # задаём по типам: m_fGlowColor - три float (12 байт), остальное int/byte,
-    # иначе граница блока уезжает на 3 байта в соседнее поле CGlowProperty.
     _sizes = {"m_fGlowColor": 12, "m_glowColorOverride": 4, "m_iGlowTeam": 4,
               "m_iGlowType": 4, "m_bGlowing": 1}
     _span = [(props[n], _sizes[n]) for n in _sizes if n in props]
@@ -477,7 +562,8 @@ def GlowThreadFunction(Options, Offsets):
     if R_SPAN <= 0 or R_SPAN > _WBUF_SIZE:
         core_missing.append("CGlowProperty (диапазон полей)")
     if core_missing:
-        msg = ("[glow] OFF - нет оффсетов: " + ", ".join(core_missing) +
+        msg = ("[glow lane%d] OFF - нет оффсетов: " % lane +
+               ", ".join(core_missing) +
                ". Запусти CS2, потом 'cs2-dumper -f json' в папке чита, "
                "перезапусти чит.")
         print(msg)
@@ -496,9 +582,24 @@ def GlowThreadFunction(Options, Offsets):
     was_enabled = False
     want_cache = {}            # упакованный цвет -> готовый {оффсет: байты}
     pawn_info = {}             # pawn -> [ts, hp, team, life, shown]
-    pawns = []                 # кэш [(pawn, glow_base, slot_addr)]: обход дорогой
+    pawns = []                 # кэш [(pawn, glow_base, slot_addr)] нашего lane
     pawns_ts = 0.0
     local_team = 0
+    # Разовый "полный проход снятия при выключении" отработал -
+    # не повторяем, пока фича не включится снова.
+    cleared_since_disable = False
+
+    last_exc_ts = 0.0
+    # Самопроверка раскладки CGlowProperty (см. _check_glow_layout) - ЛОКАЛЬНАЯ
+    # переменная воркера. Раньше это был модульный флаг `_layout_checked` без
+    # `global` в функции: присваивание делало имя локальным, чтение на первом
+    # павне падало с UnboundLocalError, исключение ловил общий except - и
+    # обводка не работала ВООБЩЕ (ноль записей), хотя остальные фичи жили.
+    # Проверка латчится только УСПЕХом: одиночное мусорное чтение (павн ещё
+    # не инициализирован) не выключает фичу до перезапуска.
+    layout_ok = False
+    layout_err_ts = 0.0
+
     while True:
         try:
             now = time.time()
@@ -516,12 +617,18 @@ def GlowThreadFunction(Options, Offsets):
 
             process = connector.ensure_process()
             client = connector.ensure_module("client.dll")
+            # Проверка сборки: оффсеты меняются от версии к версии. Если
+            # дамп не от этой сборки игры - писать в память НЕЛЬЗЯ (удар в
+            # чужие поля -> порча игровых структур -> краш клиента).
+            if not buildcheck.guard(connector, "glow", Offsets.offset):
+                time.sleep(1.0)
+                continue
             if not process or not client:
                 time.sleep(0.5)
                 continue
 
             # Выключено и чистить нечего - не читаем память зря.
-            if not opt_enabled and not was_enabled:
+            if not opt_enabled and not was_enabled and cleared_since_disable:
                 time.sleep(0.1)
                 continue
 
@@ -533,40 +640,74 @@ def GlowThreadFunction(Options, Offsets):
                 continue
 
             if not opt_enabled:
-                # Разово снимаем свечение после выключения фичи.
-                if not pawns:
-                    pawns = _iter_pawns(process, entity_list, local_pawn,
-                                        o_m_glow, o_h_player_pawn,
-                                        o_life, o_scene, o_health)
-                for _pawn, base, _slot in pawns:
-                    _clear_glow(process, base, props, (_slot, _pawn))
+                # ---------- ВЫКЛЮЧЕНИЕ: разово снимаем свечение СО ВСЕХ павнов,
+                # в т.ч. тела (фильтры жизни/HP не накручены, lane-фильтр
+                # тоже не накручен - снимаем полностью, чтобы "частично" не
+                # осталась обводка). Два прохода с паузой между: игра может
+                # отрисовать один сброс "между ними". Пишут ОБА процесса
+                # (lane 0 и 1), т.е. фактически 4 прохода - полное покрытие
+                # даже при глобальном сбросе игры между нашими записями. ----------
+                for pass_n in (1, 2):
+                    allpawns = _iter_pawns(process, entity_list, local_pawn,
+                                            o_m_glow, o_h_player_pawn,
+                                            o_life=0, o_scene=0, o_health=0,
+                                            lane=None)
+                    for _pawn, base, _slot in allpawns:
+                        _clear_glow_full(process, base, props, (_slot, _pawn))
+                    if pass_n == 1:
+                        time.sleep(CLEAR_PASS_PAUSE)
                 pawn_info.clear()
                 pawns = []
                 pawns_ts = 0.0
                 was_enabled = False
+                cleared_since_disable = True
                 time.sleep(0.05)
                 continue
 
+            # Фича включена: сброс "чистого выключения" (можно снова
+            # отработывать полное снятие при выключении).
+            cleared_since_disable = False
             was_enabled = True
 
-            # Список павнов пересобираем/перевалидируем раз в REPAWN_REFRESH:
-            # обход ~150 чтений (доли миллисекунды), а он ещё и отсеивает
-            # мёртвые и переиспользованные слоты - писать в них нельзя.
-            if not pawns or (now - pawns_ts) >= REPAWN_REFRESH:
+            # Список нашего lane пересобираем/перевалидируем раз в
+            # REPAWN_REFRESH (не каждый кадр - обход ~150 чтений). Обход
+            # лимитирован по СРОЧНОСТИ (pawns_ts - дедлайн следующего
+            # обхода), а не по "not pawns or ..." - старое короткое
+            # замыкание делало полный обход ~20 раз/с, пока lane без
+            # павнов (два воркера = ~5000 RPM/с). Новые павны всё равно
+            # ловятся дедлайном.
+            # ANTI-PHASE: lane 1 стартует на REPAWN_PHASE позже - два
+            # процесса делают свой ~2ms read-проход в разных фазах, и
+            # глобальный сброс свечения не накрывает ВСЕХ павнов
+            # одновременно (см. REPAWN_PHASE выше).
+            prev_pawn_set = set(p for p, _, _ in pawns)
+            if pawns_ts == 0.0:
+                pawns_ts = now + REPAWN_PHASE * lane
+            if now >= pawns_ts:
                 pawns = _iter_pawns(process, entity_list, local_pawn,
-                                    o_m_glow, o_h_player_pawn,
-                                    o_life, o_scene, o_health)
-                pawns_ts = now
-                # team=0 приходит и при сбое чтения (memfuncs отдаёт нули), а
-                # это трактуется как «все союзники» -> при выключенных союзниках
-                # обводка гасла бы у ВСЕХ сразу. Ноль не принимаем: оставляем
-                # прежнюю команду и пробуем снова на следующей пересборке.
-                _t = _read_int(process, local_pawn + o_team, 0)
-                if _t:
-                    local_team = _t
-                if not pawns:
-                    time.sleep(0.05)
-                    continue
+                                     o_m_glow, o_h_player_pawn,
+                                     o_life, o_scene, o_health, lane=lane)
+                pawns_ts = now + REPAWN_REFRESH
+            new_pawn_set = set(p for p, _, _ in pawns)
+            # Тела/покинувшие-мир павны, которых мы ещё светили, -
+            # разово снимаем и выбрасываем из кэша (корпус остался
+            # светиться, а entry по чужому указателю копится на
+            # каждый уникально-виденный павн - за часы игры это
+            # неограниченный рост). `pawn_info` остаётся O(размер
+            # pawns) ~ 2*SCAN_MAX/2 = ~128 на lane.
+            for gone in (prev_pawn_set - new_pawn_set):
+                info = pawn_info.pop(gone, None)
+                if info and info[4]:
+                    _clear_glow_full(process, info[5], props, (info[6], gone))
+            _t = _read_int(process, local_pawn + o_team, 0)
+            if _t:
+                local_team = _t
+            if not pawns:
+                # Павнов своего lane нет (смерть всех/лобби/нет противников
+                # нужного паритета): короткий сон, без полного обхода каждый
+                # кадр. Пересборка сама пойдёт на REPAWN_REFRESH.
+                time.sleep(0.05)
+                continue
 
             handle = getattr(process, "process_handle", None)
 
@@ -574,16 +715,13 @@ def GlowThreadFunction(Options, Offsets):
             for pawn, base, slot_addr in pawns:
                 info = pawn_info.get(pawn)
                 if info is None:
-                    info = [0.0, 0, 0, LIFESTATE_ALIVE, False]
+                    info = [0.0, 0, 0, LIFESTATE_ALIVE, False, base, slot_addr]
                     pawn_info[pawn] = info
+                # base/slot могут измениться при пересборке - обновляем
+                if info[5] != base or info[6] != slot_addr:
+                    info[5] = base
+                    info[6] = slot_addr
                 if (now - info[0]) > HP_REFRESH:
-                    # Валидация перед записью - тот же фильтр, что в ESP:
-                    # живой павн (life_state), hp в норме. Запись в слот,
-                    # который игра уже освободила/переиспользовала, уходит в
-                    # чужую память - это порча и вылет CS2 (живой тест 13.10).
-                    # Перечитка «нулей» (_read_int_stable): memfuncs при сбое
-                    # чтения отдаёт нули, поэтому один сбой выглядел бы как
-                    # смерть павна - обводка гасла бы на каждый транзиентный сбой.
                     info[0] = now
                     info[1] = _read_int_stable(process, pawn + o_health, 0, suspect=(0,))
                     info[2] = _read_int_stable(process, pawn + o_team, 0, suspect=(0,))
@@ -591,26 +729,34 @@ def GlowThreadFunction(Options, Offsets):
                 hp, team, life, shown = info[1], info[2], info[3], info[4]
 
                 if hp <= 0 or life != LIFESTATE_ALIVE:
-                    # Мёртвый/невалидный: разово снять свечение и убрать из
-                    # списка (пересбор вернёт его, если слот оживёт). Снятие -
-                    # с проверкой якоря: кэш павнов может уже указывать на
-                    # освобождённый/переиспользованный слот.
+                    # Труп: снять обводку разово и выбросить из списка.
                     if shown:
-                        _clear_glow(process, base, props, (slot_addr, pawn))
+                        _clear_glow_full(process, base, props, (slot_addr, pawn))
                         info[4] = False
                     bad.append(pawn)
                     continue
 
                 is_enemy = (team != 0 and local_team != 0 and team != local_team)
                 if not (opt_show_en if is_enemy else opt_show_al):
-                    # Группа отключена: снять обводку, если уже ставили.
                     if shown:
-                        _clear_glow(process, base, props, (slot_addr, pawn))
+                        _clear_glow_full(process, base, props, (slot_addr, pawn))
                         info[4] = False
                     continue
 
                 r, g, b = _glow_color(opt_mode, hp, team, is_enemy,
                                       opt_c_enemy, opt_c_ally)
+                if opt_mode == "Player":
+                    # Режим "цвет игрока в игре": у каждого игрока в CS2 свой
+                    # цвет из палитры 5 цветов (m_iCompTeammateColor) - он же
+                    # виден в игре на миникарте и в табло. Если цвет прочитать
+                    # не удалось - остаётся базовый цвет режима.
+                    try:
+                        from features import playercolor as _pc
+                        _rgb = _pc.rgb_for_pawn(process, entity_list, pawn, off)
+                        if _rgb:
+                            r, g, b = _rgb
+                    except Exception:
+                        pass
                 sig = _rgba_u32(r, g, b)
                 want = want_cache.get(sig)
                 if want is None:
@@ -619,9 +765,20 @@ def GlowThreadFunction(Options, Offsets):
                     want = _desired_map(r, g, b, props)
                     want_cache[sig] = want
 
-                # ГОРЯЧИЙ ПУТЬ: одно чтение блока CGlowProperty и запись только
-                # тех полей, которые игра погасила (обычно - ни одной записи).
                 raw = _read_bytes(process, base + R_LO, R_SPAN)
+                # Одноразовая самопроверка раскладки CGlowProperty (см.
+                # _check_glow_layout): при чужой сборке писать нельзя.
+                if not layout_ok:
+                    if _check_glow_layout(raw, R_LO, props):
+                        layout_ok = True
+                    else:
+                        if now - layout_err_ts >= 2.0:
+                            layout_err_ts = now
+                            logutil.error(
+                                "[glow] раскладка CGlowProperty не похожа на "
+                                "ожидаемую (m_bGlowing/m_iGlowType): запись "
+                                "отключена, чтобы не портить структуры игры")
+                        continue
                 if len(raw) != R_SPAN:
                     info[4] = False
                     bad.append(pawn)
@@ -634,8 +791,6 @@ def GlowThreadFunction(Options, Offsets):
                 info[4] = True
 
             if bad:
-                # Отвалившиеся павны (смерть/выход игрока/свободный слот)
-                # выкидываем: игра переиспользует эти адреса.
                 _dead = set(bad)
                 pawns = [(p, b, s) for p, b, s in pawns if p not in _dead]
                 for _p in _dead:
@@ -643,22 +798,20 @@ def GlowThreadFunction(Options, Offsets):
 
             # Сна нет сознательно (гонка с игрой): чем чаще перезапись, тем
             # выше шанс попасть в окно «игра погасила -> отрисовала». Цена -
-            # загрузка одного ядра (см. комментарий у констант выше).
+            # загрузка одного ядра на процесс. Два процесса (lane 0/1) -
+            # два ядра.
             time.sleep(0)
 
         except Exception as exc:
             now = time.time()
-            try:
-                if now - last_exc_ts >= 1.0:
-                    try:
-                        logutil.debug(f"[glow] loop exception: {exc}")
-                    except Exception:
-                        pass
-                    try:
-                        connector.invalidate()
-                    except Exception:
-                        pass
-                    last_exc_ts = now
-            except Exception:
+            if now - last_exc_ts >= 1.0:
+                try:
+                    logutil.debug(f"[glow lane{lane}] loop exception: {exc}")
+                except Exception:
+                    pass
+                try:
+                    connector.invalidate()
+                except Exception:
+                    pass
                 last_exc_ts = now
             time.sleep(0.3)

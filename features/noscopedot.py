@@ -1,8 +1,20 @@
 import os
 import json
+import time
 
 from functions import memfuncs
 from functions import calculations
+
+# Диагностика точки ноускопа (runtime-лог вне дерева проекта).
+_state_ts = 0.0
+
+# Кэш ЖИВОГО состояния (зум/живь/оружие). Эти данные меняются редко
+# (смена оружия, вход/выход из зума), а читались каждый кадр: 7+
+# чтений памяти на КАДР (~2000/с впустую). TTL 40 мс - задержка
+# появления/исчезновения точки на глаз незаметна.
+LIVE_TTL = 0.04
+_live_cache = {"ts": 0.0, "lp": 0, "el": 0, "zoomed": False,
+               "alive": False, "widx": -1}
 
 try:
     from features.esp.colors import resolve_color
@@ -37,7 +49,7 @@ _REPO = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)),
 
 _schema = None
 _col_cache = {}
-_wpn_cache = {"h": -1, "idx": -1, "zl": -1}
+_wpn_cache = {"h": -1, "idx": -1, "zl": -1, "ent": 0}
 
 
 def _get_schema():
@@ -90,7 +102,9 @@ def _weapon_index(proc, client_base, local_pawn, o, sch):
     ESP-сканера), индекс - uint16 по каноничной вложенной композиции
     (ent + AM + Item + idx). uint16 ОБЯЗАТЕЛЬНО: int32 затягивает
     соседнее m_iEntityQuality в старшую половину (0x40000-мусор).
-    Кэш по handle."""
+    Кэш по handle + сверка сущности: handle в CS2 ПЕРЕИСПОЛЬЗУЕТСЯ, без
+    сверки кэш отдаёт индекс ПРЕДЫДУЩЕГО оружия (точка ноускопа "умирала"
+    после смены оружия - тот же баг, что был в ESP и фовченджере)."""
     ws_off = sch.get("m_pWeaponServices", 0)
     aw_off = sch.get("m_hActiveWeapon", 0)
     am_off = sch.get("m_AttributeManager", 0)
@@ -107,11 +121,9 @@ def _weapon_index(proc, client_base, local_pawn, o, sch):
             handle = int(memfuncs.ProcMemHandler.ReadUInt(proc, ws + aw_off))
         except Exception:
             handle = int(memfuncs.ProcMemHandler.ReadInt(proc, ws + aw_off)) & 0xFFFFFFFF
-        if handle and handle == _wpn_cache["h"]:
-            return (_wpn_cache["idx"], _wpn_cache["zl"])
         if not handle:
             # Нет оружия (смерть/межраунд) - кэш сбрасываем
-            _wpn_cache.update(h=-1, idx=-1, zl=-1)
+            _wpn_cache.update(h=-1, idx=-1, zl=-1, ent=0)
             return None
         index = handle & HANDLE_SER_MASK
         el = memfuncs.ProcMemHandler.ReadPointer(proc, client_base + o.dwEntityList)
@@ -125,6 +137,9 @@ def _weapon_index(proc, client_base, local_pawn, o, sch):
             proc, le + ENT_STRIDE * (index & HANDLE_IDX_MASK))
         if not ent:
             return None
+        # Кэш валиден только если в слоте всё ещё та же сущность.
+        if handle == _wpn_cache["h"] and ent == _wpn_cache["ent"]:
+            return (_wpn_cache["idx"], _wpn_cache["zl"])
         # Индекс: uint16 по вложенной композиции атрибутов (калибровка)
         widx = int(memfuncs.ProcMemHandler.ReadUShort(proc, ent + am_off + item_off + idx_off))
         zl = -1
@@ -133,7 +148,7 @@ def _weapon_index(proc, client_base, local_pawn, o, sch):
                 zl = int(memfuncs.ProcMemHandler.ReadInt(proc, ent + zl_off))
             except Exception:
                 pass
-        _wpn_cache.update(h=handle, idx=widx, zl=zl)
+        _wpn_cache.update(h=handle, idx=widx, zl=zl, ent=ent)
         return (widx, zl)
     except Exception:
         return None
@@ -209,48 +224,74 @@ def draw_cfg(pme, processHandle, clientBaseAddress, Offsets, cfg):
             return
         o = Offsets.offset
 
-        # Локальный павн
-        lp = 0
-        try:
-            lp = memfuncs.ProcMemHandler.ReadPointer(
-                processHandle, clientBaseAddress + o.dwLocalPlayerPawn)
-        except Exception:
-            pass
-
-        # Зум: m_bIsScoped ИЛИ 0<FOV<89 (fovchanger пишет m_bIsScoped=0
-        # в зуме при "Убрать чёрный скоуп" - FOV-чек обязателен)
-        zoomed = False
-        if lp:
+        # Локальный павн + кэш живого состояния (зум/живь/оружие).
+        # Эти данные меняются редко (смена оружия, вход/выход из зума), а
+        # читались каждый кадр: 7+ чтений памяти на КАДР (~2000/с впустую).
+        # TTL 40 мс - задержка появления/исчезновения точки незаметна.
+        _now = time.time()
+        c = _live_cache
+        if (_now - c["ts"]) >= LIVE_TTL:
+            c["ts"] = _now
+            lp = 0
             try:
-                zoomed = memfuncs.ProcMemHandler.ReadInt(
-                    processHandle, lp + o.m_bIsScoped) == 1
+                lp = memfuncs.ProcMemHandler.ReadPointer(
+                    processHandle, clientBaseAddress + o.dwLocalPlayerPawn)
             except Exception:
                 pass
-            if not zoomed:
+            c["lp"] = lp
+            c["el"] = 0
+            try:
+                c["el"] = memfuncs.ProcMemHandler.ReadPointer(
+                    processHandle, clientBaseAddress + o.dwEntityList) or 0
+            except Exception:
+                c["el"] = 0
+            # Зум: m_bIsScoped ИЛИ 0<FOV<89 (fovchanger пишет m_bIsScoped=0
+            # в зуме при "Убрать чёрный скоуп" - FOV-чек обязателен)
+            zoomed = False
+            if lp:
                 try:
-                    cam = memfuncs.ProcMemHandler.ReadPointer(
-                        processHandle, lp + o.m_pCameraServices)
-                    if cam:
-                        cf = memfuncs.ProcMemHandler.ReadInt(processHandle, cam + o.m_iFOV)
-                        if 0 < cf < 89:
-                            zoomed = True
+                    zoomed = memfuncs.ProcMemHandler.ReadInt(
+                        processHandle, lp + o.m_bIsScoped) == 1
                 except Exception:
                     pass
+                if not zoomed:
+                    try:
+                        cam = memfuncs.ProcMemHandler.ReadPointer(
+                            processHandle, lp + o.m_pCameraServices)
+                        if cam:
+                            cf = memfuncs.ProcMemHandler.ReadInt(processHandle, cam + o.m_iFOV)
+                            if 0 < cf < 89:
+                                zoomed = True
+                    except Exception:
+                        pass
+            # Жив? (байт, 0 = жив)
+            alive = False
+            if lp:
+                try:
+                    alive = int(memfuncs.ProcMemHandler.ReadBytes(
+                        processHandle, lp + o.m_lifeState, 1)[0]) == 0
+                except Exception:
+                    pass
+            widx = -1
+            if lp and c["el"]:
+                try:
+                    _res = _weapon_index(processHandle, clientBaseAddress, lp, o,
+                                         _get_schema())
+                    if _res is not None:
+                        widx = _res[0]
+                except Exception:
+                    widx = -1
+            c["zoomed"] = zoomed
+            c["alive"] = alive
+            c["widx"] = widx
+        lp = c["lp"]
+        zoomed = c["zoomed"]
+        alive = c["alive"]
+        widx = c["widx"]
 
-        # Жив? (байт, 0 = жив)
-        alive = False
-        if lp:
-            try:
-                alive = int(memfuncs.ProcMemHandler.ReadBytes(
-                    processHandle, lp + o.m_lifeState, 1)[0]) == 0
-            except Exception:
-                pass
 
         if lp and not zoomed and alive:
-            sch = _get_schema()
-            res = _weapon_index(processHandle, clientBaseAddress, lp, o, sch)
-            if res is not None:
-                widx, _zl = res
+            if widx >= 0:
                 if widx in SNIPER_ITEM_IDS:
                     try:
                         col = pme.fade_color(cfg["color"], cfg["opacity"])
@@ -259,7 +300,42 @@ def draw_cfg(pme, processHandle, clientBaseAddress, Offsets, cfg):
                     _ncx, _ncy = calculations.native_crosshair_center()
                     pme.draw_circle(int(_ncx), int(_ncy),
                                     int(round(cfg["radius"])), color=col)
+                    _log_state(cfg, True, zoomed, alive, widx)
+                else:
+                    _log_state(cfg, False, zoomed, alive, widx)
+            else:
+                _log_state(cfg, False, zoomed, alive, -1)
+        else:
+            _log_state(cfg, False, zoomed, alive, -1)
 
     except Exception:
         # Фича подтверждена: молча не рвём кадр оверлея
+        pass
+
+
+def _log_state(cfg, drawn, zoomed, alive, widx):
+    """Диагностика точки ноускопа: строка раз в секунду в runtime-лог
+    (вне дерева проекта, см. globals.log_path). Помогает разобрать, почему
+    точка не рисуется (гейт зума/жизни/оружия), без гадания."""
+    global _state_ts
+    now = time.time()
+    if now - _state_ts < 1.0:
+        return
+    _state_ts = now
+    try:
+        import globals as _globals
+        _lp = _globals.log_path("noscope_state.log")
+        if not _lp:
+            return
+        with open(_lp, "a", encoding="utf-8") as _f:
+            try:
+                from features.esp.core import WEAPON_NAMES as _WN
+                _wn = _WN.get(widx, "?")
+            except Exception:
+                _wn = "?"
+            _f.write("t=%.1f enabled=%s drawn=%s zoomed=%s alive=%s widx=%s(%s) sniper=%s\n"
+                     % (now, int(bool(cfg.get("enabled"))), int(bool(drawn)),
+                        int(bool(zoomed)), int(bool(alive)), widx, _wn,
+                        int(widx in SNIPER_ITEM_IDS)))
+    except Exception:
         pass

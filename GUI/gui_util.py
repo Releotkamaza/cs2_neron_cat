@@ -16,6 +16,78 @@ WDA_NONE = 0x00000000
 HIDDEN = False
 STREAMPROOF = False
 
+def toggle_dpg():
+    """Показать окно настроек, если оно скрыто; спрятать, если открыто.
+
+    Окно скрыто из панели задач (WS_EX_TOOLWINDOW), поэтому и открыть, и
+    спрятать его можно только хоткеем (Hotkey_OpenMenu). Вызывается из
+    главного процесса (окно живёт в процессе GUI) - ShowWindow/
+    SetForegroundWindow работают между процессами.
+    True - окно открыто."""
+    global HIDDEN
+    global STREAMPROOF
+    hwnd = win32gui.FindWindow(None, "NERON")
+    if not hwnd:
+        return False
+    try:
+        visible = bool(win32gui.IsWindowVisible(hwnd))
+    except Exception:
+        visible = False
+    if visible:
+        try:
+            win32gui.ShowWindow(hwnd, win32con.SW_HIDE)
+        except Exception:
+            pass
+        HIDDEN = True
+        return False
+    try:
+        win32gui.ShowWindow(hwnd, win32con.SW_SHOW)
+    except Exception:
+        pass
+    if STREAMPROOF:
+        try:
+            SetWindowDisplayAffinity(hwnd, WDA_NONE)
+            SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE)
+        except Exception:
+            pass
+    HIDDEN = False
+    try:
+        win32gui.SetForegroundWindow(hwnd)
+    except Exception:
+        pass
+    return True
+
+
+def show_dpg():
+    """Показать окно настроек и вывести его на передний план.
+
+    Окно скрыто из панели задач (WS_EX_TOOLWINDOW), поэтому открыть его
+    можно только хоткеем (Hotkey_OpenMenu). Вызывается из главного процесса
+    (окно живёт в процессе GUI) - ShowWindow/SetForegroundWindow работают
+    между процессами."""
+    global HIDDEN
+    global STREAMPROOF
+    hwnd = win32gui.FindWindow(None, "NERON")
+    if not hwnd:
+        return False
+    try:
+        win32gui.ShowWindow(hwnd, win32con.SW_SHOW)
+    except Exception:
+        pass
+    if STREAMPROOF:
+        try:
+            SetWindowDisplayAffinity(hwnd, WDA_NONE)
+            SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE)
+        except Exception:
+            pass
+    HIDDEN = False
+    try:
+        win32gui.SetForegroundWindow(hwnd)
+    except Exception:
+        pass
+    return True
+
+
 def hide_dpg():
     global HIDDEN
     global STREAMPROOF

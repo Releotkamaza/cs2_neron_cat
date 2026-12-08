@@ -32,7 +32,20 @@ def RecoilControl_Update(processHandle, clientBaseAddress, Offsets, Options):
                         aimPunch_x, aimPunch_y = 0.0, 0.0
 
 		sensitivityBase = memfuncs.ProcMemHandler.ReadPointer(processHandle, clientBaseAddress + Offsets.offset.dwSensitivity)
-		sensitivity = memfuncs.ProcMemHandler.ReadFloat(processHandle, sensitivityBase + Offsets.offset.dwSensitivity_sensitivity)
+		sensitivity = 0.0
+		if sensitivityBase and sensitivityBase >= 0x10000:
+			sensitivity = memfuncs.ProcMemHandler.ReadFloat(processHandle, sensitivityBase + Offsets.offset.dwSensitivity_sensitivity)
+		# Neutral unit-gain fallback when c_sens is unreadable (stale/zero
+		# dwSensitivity on this build).  Keeps RCS functional instead of
+		# failing closed; a valid c_sens, when readable, overrides it.
+		# c_sens plausibility window [0.05, 100]; a stale/zero/garbage read
+		# falls back to the neutral unit gain instead of mis-scaling aim.
+		if (not sensitivity or sensitivity < 0.05 or sensitivity > 100.0):
+			logutil.error(
+				"rcs: c_sens %s not in plausible window [0.05, 100];"
+				" using user-tunable fallback gain (stale/zero dwSensitivity?)", sensitivity)
+			sensitivity = float(Options.get("RecoilSensitivity", 1.0) or 1.0)
+
 
 		if 1 < shotsFired < 999999 and not globals.RCS_CTRL_BY_AIMBOT:
 			deltaX = (aimPunch_x - oldPunch_x) * -1.0

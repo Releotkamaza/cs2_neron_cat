@@ -123,6 +123,62 @@ def world_to_screen(view_matrix: Matrix, position: Vector3):
     py = (height_float / 2.0) - (0.5 * screen_y * height_float) + 0.5
     return Vector2(px, py)
 
+def camera_from_view_matrix(mat):
+    """(позиция камеры, направление взгляда) из world-to-screen матрицы CS2.
+
+    Канон Valve (Source/CS2): матрица - преобразование world->view в
+    row-vector соглашении; строки 0 и 1 - оси right/up, строка 3 - forward
+    (её же использует world_to_screen как глубину), в 4-м элементе каждой
+    строки - "-dot(ось, позиция камеры)".
+
+    ВАЖНО: оси в матрице НЕ единичные - они умножены на проекционные
+    множители (в проде: |right| = 0.5755, |up| = 1.0230, |forward| = 1.0).
+    Поэтому наивная формула "-сумма(ось_i * перенос_i)" даёт неверную
+    позицию (на реальной матрице - ошибка ~530 юнитов, радар уезжал).
+    Правильно: привести каждую ось к единичной и поделить её перенос на
+    тот же масштаб:
+        cam = sum( unit_i * (-t_i / |axis_i|) )
+
+    Зачем: после смерти локальный павн остаётся в точке смерти, а камера
+    уезжает к наблюдаемому игроку (spectate). Оверлеи, которые строятся
+    "от игрока" (радар), должны следовать за камерой, а не за трупом.
+
+    Если матрица не похожа на канон (вырожденная ось) - None, вызывающий
+    код остаётся на прежнем поведении.
+
+    Возвращает (Vector3 origin, (fx, fy, fz) forward) или None.
+    """
+    try:
+        rows = [list(r) for r in mat]
+        if len(rows) != 4:
+            return None
+        cam = [0.0, 0.0, 0.0]
+        fwd = None
+        for idx in (0, 1, 3):
+            r = rows[idx]
+            k = math.sqrt(r[0] * r[0] + r[1] * r[1] + r[2] * r[2])
+            if k < 1e-6:
+                return None
+            s = -r[3] / k
+            for c in range(3):
+                cam[c] += (r[c] / k) * s
+            if idx == 3:
+                fwd = (r[0] / k, r[1] / k, r[2] / k)
+        x, y, z = cam
+        if not (math.isfinite(x) and math.isfinite(y) and math.isfinite(z)):
+            return None
+        # Санити: мировые координаты CS2 - тысячи юнитов, z - сотни.
+        if abs(x) > 100000.0 or abs(y) > 100000.0:
+            return None
+        if z < -20000.0 or z > 50000.0:
+            return None
+        if fwd is None:
+            return None
+        return Vector3(x, y, z), fwd
+    except Exception:
+        return None
+
+
 def calculate_angles(from_: Vector3, to: Vector3) -> Vector2:
     deltaX = to.x - from_.x
     deltaY = to.y - from_.y

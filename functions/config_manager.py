@@ -165,6 +165,7 @@ def apply_profile(name, cfgmgr, Options, SharedFlags=None, local_opts=None):
         _tbm = str(Options.get("TriggerbotMode", "SadraKhorami") or "SadraKhorami")
         Options["EnableTriggerbot"] = _tbm != "Выкл"
         Options["TriggerbotWallbang"] = _tbm == "Releotkamaza"
+        Options["TriggerbotMixed"] = _tbm == "Mixed"
     except Exception:
         pass
     if local_opts is not None:
@@ -192,6 +193,10 @@ class ConfigHotkeyEngine:
         self._binds = {}
         self._binds_ts = 0.0
         self._prev = {}
+        # capture читается из Manager-прокси (IPC). В горячем цикле кадра это
+        # лишний round-trip каждый кадр, поэтому кешируем на 100 мс.
+        self._cap_ts = 0.0
+        self._cap_val = False
 
     def _refresh_binds(self, now):
         if now - self._binds_ts >= BINDS_POLL_INTERVAL:
@@ -209,7 +214,10 @@ class ConfigHotkeyEngine:
     def poll(self, local_opts, Options):
         now = time.time()
         self._refresh_binds(now)
-        if self._capture_active():
+        if now - self._cap_ts >= 0.1:
+            self._cap_ts = now
+            self._cap_val = self._capture_active()
+        if self._cap_val:
             self._prev.clear()
             return
         for name, code in self._binds.items():

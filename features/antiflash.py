@@ -3,6 +3,8 @@ from functions import logutil
 from functions.process_watcher import ProcessConnector
 import time
 
+from functions import buildcheck
+
 # Максимальная яркость вспышки: 255 = как обычно, 0 = вспышка не видна.
 # Игровые константы, не оффсеты.
 FLASH_ALPHA_NORMAL = 255.0
@@ -41,6 +43,12 @@ def AntiFlashThreadFunction(Options, Offsets):
 
             process = connector.ensure_process()
             client = connector.ensure_module("client.dll")
+            # Проверка сборки: оффсеты меняются от версии к версии. Если
+            # дамп не от этой сборки игры - писать в память НЕЛЬЗЯ (удар в
+            # чужие поля -> порча игровых структур -> краш клиента).
+            if not buildcheck.guard(connector, "antiflash", Offsets.offset):
+                time.sleep(1.0)
+                continue
 
             # Быстрый путь: выключено и нормализовано - спим дольше без чтений памяти
             if not enable_local and last_enabled is False:

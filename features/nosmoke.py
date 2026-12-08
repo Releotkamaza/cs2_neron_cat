@@ -4,6 +4,8 @@ import os
 import struct
 import time
 
+from functions import buildcheck
+
 from functions import memfuncs
 from functions import logutil
 from functions.process_watcher import ProcessConnector
@@ -266,6 +268,22 @@ def _confirm_smoke(hproc, entlist_ptr, i, entity, name_off):
         return False
 
 
+def _visibility_needs_smokes(Options):
+    """Нужен ли список смоков проверкам видимости.
+
+    Дым учитывается ВСЕГДА (см. visibility.get_visibility), поэтому смоки
+    нужны любому активному потребителю: ESP, аим, триггер. Триггер теперь
+    проверяет видимость во всех режимах — достаточно его включённости.
+    """
+    try:
+        return (bool(Options.get("ESP_VisibleCheckBox", False))
+                or bool(Options.get("EnableAimbotVisibilityCheck", False))
+                or (bool(Options.get("EnableTriggerbot", False))
+                    and bool(Options.get("EnableTriggerbotVisibilityCheck", False))))
+    except Exception:
+        return False
+
+
 def NoSmokeThreadFunction(Options, Offsets, Runtime=None):
     connector = ProcessConnector("cs2.exe", modules=["client.dll"])
     off = Offsets.offset
@@ -286,10 +304,9 @@ def NoSmokeThreadFunction(Options, Offsets, Runtime=None):
               "Обнови output/ (запусти CS2, потом cs2-dumper -f json)", flush=True)
 
     enable_local = bool(Options.get("EnableNoSmoke", False))
-    # Список смоков нужен ещё и проверке видимости (ESP_VisibleCheckBox /
-    # EnableAimbotVisibilityCheck): она считает врага за дымом невидимым.
-    vis_check = (bool(Options.get("ESP_VisibleCheckBox", False))
-                 or bool(Options.get("EnableAimbotVisibilityCheck", False)))
+    # Список смоков нужен ещё и проверкам видимости (ESP / аим / триггер):
+    # они считают врага за дымом невидимым. Каждая фича независима.
+    vis_check = _visibility_needs_smokes(Options)
     opts_ts = time.time()
 
     # Отсчёт до деспавна смока: ключ - центр детонации (округлённый;
@@ -309,8 +326,7 @@ def NoSmokeThreadFunction(Options, Offsets, Runtime=None):
             now = time.time()
             if now - opts_ts >= OPTS_REFRESH:
                 enable_local = bool(Options.get("EnableNoSmoke", False))
-                vis_check = (bool(Options.get("ESP_VisibleCheckBox", False))
-                             or bool(Options.get("EnableAimbotVisibilityCheck", False)))
+                vis_check = _visibility_needs_smokes(Options)
                 opts_ts = now
 
             if not enable_local and not vis_check:
@@ -329,6 +345,12 @@ def NoSmokeThreadFunction(Options, Offsets, Runtime=None):
 
             hproc = connector.ensure_process()
             client = connector.ensure_module("client.dll")
+            # Проверка сборки: оффсеты меняются от версии к версии. Если
+            # дамп не от этой сборки игры - писать в память НЕЛЬЗЯ (удар в
+            # чужие поля -> порча игровых структур -> краш клиента).
+            if not buildcheck.guard(connector, "nosmoke", Offsets.offset):
+                time.sleep(1.0)
+                continue
 
             entlist_ptr = rd_ptr(hproc, client + off.dwEntityList)
             if not entlist_ptr:

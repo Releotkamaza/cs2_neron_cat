@@ -45,13 +45,23 @@ def _rpm_buf(handle, address, size):
     return buf
 
 
+# Счётчик чтений памяти (для замеров оптимизации): каждый Read* увеличивает
+# его на 1. Нужен, чтобы измерить, сколько раз в секунду чит дёргает память
+# игры (CPU-метрика этого не показывает - фон съедается рендером).
+_READ_COUNT = 0
+
+
 class ProcMemHandler:
     @staticmethod
     def ReadPointer(proc, address):
+        global _READ_COUNT
+        _READ_COUNT += 1
         return struct.unpack_from('<q', _rpm_buf(proc.process_handle, address, 8), 0)[0]
 
     @staticmethod
     def ReadBytes(proc, address, bytes_count):
+        global _READ_COUNT
+        _READ_COUNT += 1
         return _rpm_buf(proc.process_handle, address, bytes_count).raw
 
     @staticmethod
@@ -60,32 +70,46 @@ class ProcMemHandler:
 
     @staticmethod
     def ReadInt(proc, address):
+        global _READ_COUNT
+        _READ_COUNT += 1
         return struct.unpack_from('<i', _rpm_buf(proc.process_handle, address, 4), 0)[0]
 
     @staticmethod
     def ReadFloat(proc, address):
+        global _READ_COUNT
+        _READ_COUNT += 1
         return struct.unpack_from('<f', _rpm_buf(proc.process_handle, address, 4), 0)[0]
 
     @staticmethod
     def ReadVec(proc, address):
+        global _READ_COUNT
+        _READ_COUNT += 1
         buf = _rpm_buf(proc.process_handle, address, 12)
         x, y, z = struct.unpack_from('fff', buf, 0)
         return Vector3(x, y, z)
 
     @staticmethod
     def ReadUShort(proc, address):
+        global _READ_COUNT
+        _READ_COUNT += 1
         return struct.unpack_from('H', _rpm_buf(proc.process_handle, address, 2), 0)[0]
 
     @staticmethod
     def ReadUInt(proc, address):
+        global _READ_COUNT
+        _READ_COUNT += 1
         return struct.unpack_from('<I', _rpm_buf(proc.process_handle, address, 4), 0)[0]
 
     @staticmethod
     def ReadBool(proc, address):
+        global _READ_COUNT
+        _READ_COUNT += 1
         return struct.unpack_from('?', _rpm_buf(proc.process_handle, address, 1), 0)[0]
 
     @staticmethod
     def ReadString(proc, address, length):
+        global _READ_COUNT
+        _READ_COUNT += 1
         try:
             raw = ProcMemHandler.ReadBytes(proc, address, length)
             # Ищем конец строки (нулевой байт)
@@ -99,6 +123,8 @@ class ProcMemHandler:
 
     @staticmethod
     def ReadMatrix(proc, address):
+        global _READ_COUNT
+        _READ_COUNT += 1
         bytes_ = ProcMemHandler.ReadBytes(proc, address, 4 * 16)
         matrix = struct.unpack('16f', bytes_)
         matrix = Matrix([

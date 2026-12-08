@@ -2,6 +2,8 @@
 import time
 import win32api
 
+from functions import sys_hotkeys as _sys_hotkeys
+
 
 # (config-ключ настройки, подпись в GUI-попапе)
 # Мультипозиционные тумблеры (см. TOGGLE_CYCLE) хранят строку: хоткей
@@ -22,22 +24,25 @@ TOGGLE_FEATURES = [
     ("EnableESPBombTimer", "Таймер бомбы"),
     ("EnableShowSpectators", "Наблюдатели"),
     ("EnableGlow", "Обводка (Glow)"),
+    ("EnableRadar", "Радар"),
 ]
 
-# Мультипозиционные тогглы: хоткей переключает между "Выкл" (первое
-# значение списка) и последним активным режимом, который юзер выбирал
-# последним (из движка или в GUI). Ключ обязан быть в TOGGLE_FEATURES.
 TOGGLE_CYCLE = {
-    "TriggerbotMode": ["Выкл", "SadraKhorami", "Releotkamaza"],
+    "TriggerbotMode": ["Выкл", "SadraKhorami", "Releotkamaza", "Mixed", "BVH"],
     "NoScopeCrosshairMode": ["Выкл", "Кастомный", "Точка"],
 }
 
-# Описания для hover-попапа (ключ настройки -> текст). Показываются под
-# заголовком. Сюда же попадают настройки БЕЗ хоткея - они регистрируются
-# как «только описание» (без кнопок бинда).
+TRIGGERBOT_MODE_LABELS = {
+    "Выкл": "Выкл - триггер выключен",
+    "SadraKhorami": "SadraKhorami - классика: цель из-под перекрестья",
+    "Releotkamaza": "Releotkamaza - автоволл: скан врагов по углам, выстрел в голову",
+    "Mixed": "Mixed - классика + автоволл как страховка",
+    "BVH": "BVH - классика + обязательная проверка видимости по геометрии карты (стены)",
+}
+
 DESCRIPTIONS = {
     "EnableESP": "Мастер-ключ: включает всю вкладку ESP целиком.",
-    "TriggerbotMode": "SadraKhorami - классический тригер, не стреляет через стены, Releotkamaza - авол тригер",
+    "TriggerbotMode": "SadraKhorami - классический тригер, не стреляет через стены, Releotkamaza - авол тригер, Mixed - оба режима сразу (сработал любой - стреляем), BVH - видимость по геометрии карты (стены)",
     "EnableAimbot": "Наведение на противника по выбранной позиции.",
     "EnableRecoilControl": "Компенсация вертикальной отдачи при стрельбе.",
     "EnableBhop": "Автоматический прыжок при удержании пробела.",
@@ -54,6 +59,8 @@ DESCRIPTIONS = {
     "EnableCustomCrosshair": "Кастомный прицел, стандартный прицел кс2 можно отключить через консольную команду crosshair 0",
     "Crosshair_Outline": "Обводка вокруг кастомного прицела",
     "TriggerbotRequireGround": "При включении triggerbot отключается в полёте",
+    "EnableTriggerbotTeamCheck": "Не стрелять по тиммейтам: цель и кандидаты автоволл-скана отсеиваются по команде.",
+    "EnableTriggerbotCrosshairTeamCheck": "Не стрелять, если под перекрестьем тиммейт (сверка m_iIDEntIndex, когда цель выбрана по углам). Работает только при включённой проверке на тиммейта.",
 }
 
 
@@ -93,44 +100,20 @@ def active_feature_labels(Options):
 
 
 class HotkeyEngine:
-    """Общий движок тоггл-хоткеев. Заменяет пер-фичевые опросы, которые
-    жили в main-лупе (ESP) и в воркере триггера. Фронт нажатия
-    (переход отпущена->нажата) переключает значение фичи в Options:
-    для bool-тогглов инвертирует, для мультипозиционных (TOGGLE_CYCLE)
-    переключает между "Выкл" и последним активным режимом. Клавиши
-    читаются из local_opts (кэш главного цикла, свежесть ~100 мс),
-    запись идёт сквозь в Options (Manager + дебаунс сохранения) с
-    зеркалированием в local_opts, чтобы следующее нажатие переключало
-    актуальное значение, а не устаревшее."""
 
     def __init__(self):
         self._prev = {}
         self._last_active = {}   # TOGGLE_CYCLE: режим до переключения в "Выкл"
-        self._flags_ts = 0.0
-        self._capture_active = False
+        # Окно бинда: по временным меткам из Flags (см. functions/sys_hotkeys.py).
+        # Булев флаг "capture" залипал (окно закрыли во время бинда) - и
+        # тумблеры переставали работать совсем.
+        self._guard = _sys_hotkeys.CaptureGuard()
 
     def _capture_flag(self, Flags, now):
-        """Флаг активного захвата клавиши (ставит GUI на время бинда).
-        Кэш 10 Гц, не каждый кадр - Manager-чтения не на каждый poll."""
-        if Flags is None:
-            return False
-        if now - self._flags_ts >= 0.1:
-            self._flags_ts = now
-            try:
-                self._capture_active = bool(Flags.get("capture", False))
-            except Exception:
-                self._capture_active = False
-        return self._capture_active
+        self._guard.update(Flags, now)
+        return self._guard.muted(now)
 
     def _next_value(self, key, Options, local_opts):
-        """Новое значение фичи при фронте нажатия хоткея.
-
-        TOGGLE_CYCLE: не цикл по списку, а простое "вкл/выкл" -
-        между "Выкл" и последним активным режимом (его юзер выбирал
-        последним, неважно - хоткеем или в GUI). Переход из активного
-        режима в "Выкл" запоминает этот режим как last_active; переход
-        из "Выкл" возвращает его. Если активного ещё не было - первый
-        не-"Выкл" режим из списка."""
         cycle = TOGGLE_CYCLE.get(key)
         if cycle:
             try:
@@ -156,9 +139,6 @@ class HotkeyEngine:
     def poll(self, local_opts, Options, Flags=None):
         now = time.time()
         if self._capture_flag(Flags, now):
-            # Во время захвата клавиши бинда тоглы молчат: нажатие
-            # биндимой клавиши не должно дёргать фичу. Сброс prev,
-            # чтобы отпускание клавиши после бинда не дало фронт.
             self._prev.clear()
             return
         for key, _label in TOGGLE_FEATURES:
@@ -182,13 +162,6 @@ class HotkeyEngine:
                 except Exception:
                     pass
                 local_opts[key] = new_val
-        # Мастер-ключ панели активных функций (features/active_list.py):
-        # не тумблер фичи, а переключение видимости окна списка. Фронт
-        # нажатия инвертирует ActiveListVisible (в Options и local_opts).
-        # Клавиша - стандартный toggle-ключ (ToggleKey_EnableActiveList,
-        # биндится во всплывающем попапе на галочке "Включение активных
-        # функций", как у остальных функций). Работает ТОЛЬКО при
-        # включённой галочке: выключенная панель не копит переключения.
         try:
             al_enabled = bool(Options.get("EnableActiveList", False))
         except Exception:

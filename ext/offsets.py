@@ -56,11 +56,12 @@ class Offset:
     m_bMatchWaitingForResume: int
     m_bGameRestart: int
     m_iDesiredFOV: int
-
-    # ВАЖНО: m_boneArray удалён - был единственным хардкодом (128) и никем
-    # не читался. Костный массив во всей кодовой базе вычисляется как
-    # m_modelState + 0x80 (см. BONE_ARRAY_OFF в features/esp/core.py):
-    # это структурная константа layout движка, в дампах её нет.
+    dwGlobalVars: int = 0
+    # C_CSPlayerPawn::m_angEyeAngles - углы взгляда игрока (pitch,yaw,roll).
+    # Нужны радару: стрелка направления взгляда.
+    m_angEyeAngles: int = 0
+    m_hGroundEntity: int = 0
+    m_flSimulationTime: float = 0.0
 
 
 class Client:
@@ -151,7 +152,8 @@ def _safe_offset(oc: Client, key: str) -> int:
     Нужно для полей, которые могут отсутствовать в актуальных оффсетах,
     но код их ожидает (например, dwSensitivity)."""
     try:
-        return oc.offset(key)
+        v = oc.offset(key)
+        return 0 if v is None else v
     except OffsetError:
         return 0
 
@@ -213,4 +215,10 @@ def get_offsets() -> Offset:
         m_bMatchWaitingForResume=oc.get("C_CSGameRules", "m_bMatchWaitingForResume"),
         m_bGameRestart=oc.get("C_CSGameRules", "m_bGameRestart"),
         m_iDesiredFOV=oc.get("CBasePlayerController", "m_iDesiredFOV"),
+        dwGlobalVars=_safe_offset(oc, "dwGlobalVars"),
+        m_angEyeAngles=_safe_schema(oc, "C_CSPlayerPawn", "m_angEyeAngles"),
+        m_hOriginalController=_safe_schema(oc, "C_CSPlayerPawnBase", "m_hOriginalController"),
+        m_iCompTeammateColor=_safe_schema(oc, "CCSPlayerController", "m_iCompTeammateColor"),
+        m_hGroundEntity=_safe_schema(oc, "C_BaseEntity", "m_hGroundEntity"),
+        m_flSimulationTime=_safe_schema(oc, "C_BaseEntity", "m_flSimulationTime"),
     )

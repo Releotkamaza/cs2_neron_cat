@@ -75,6 +75,22 @@ def draw_shadowed_label(text, x, y, size=12, color="#FFFFFF"):
     _draw_text(text, x, y, size=size, color=base)
 
 
+def draw_panel_text(text, x, y, size=12, color="#FFFFFF", shadow_alpha=0.7):
+    """Текст без подложки-плашки (только мягкая тень).
+
+    Для панелей/диагностики: в отличие от draw_shadowed_label не рисует
+    прямоугольник под строкой, даже когда общий режим TEXT_OUTLINE_MODE
+    равен "plate".
+    """
+    base = _rcol(color)
+    try:
+        shade = pme.fade_color(resolve_color("#000000"), float(shadow_alpha))
+    except Exception:
+        shade = resolve_color("#000000")
+    _draw_text(text, x + 1, y + 1, size=size, color=shade)
+    _draw_text(text, x, y, size=size, color=base)
+
+
 def draw_name(player_name, x, y, color="#FFFFFF", font_size=12):
     if player_name:
         draw_shadowed_label(player_name, x, y, size=font_size, color=color)
@@ -150,8 +166,44 @@ def draw_box(rect_left, rect_top, rect_width, rect_height, color, thickness_scal
     pme.draw_line(x2, y2, x2, y2 - L, color=col, thick=T)
 
 
-def draw_skeleton(bones, bone_connections, color, thickness=None, joint_radius=None):
+_conn_set_cache = {}
+
+
+def _conn_set(bone_connections):
+    """Множество имён костей, участвующих в связях, с кешем по объекту списка.
+
+    Список связей — модульная константа, а draw_skeleton зовётся каждый кадр
+    на каждого игрока: раньше set() собирался заново ~10 раз за кадр.
+    """
+    key = id(bone_connections)
+    hit = _conn_set_cache.get(key)
+    if hit is not None and hit[0] is bone_connections:
+        return hit[1]
+    names = set()
+    for s_name, e_name in bone_connections:
+        names.add(s_name)
+        names.add(e_name)
+    _conn_set_cache[key] = (bone_connections, names)
+    return names
+
+
+def draw_skeleton(bones, bone_connections, color, thickness=None, joint_radius=None,
+                  bone_visible=None, dim_color=None):
+    """Скелет с частичным окрасом.
+
+    bone_visible: {имя_кости: bool} - результат проверки видимости. None -
+    проверка не считалась, всё рисуется базовым цветом. Сегмент, у которого
+    виден только один конец, делится пополам: видимая половина - базовым
+    цветом, скрытая - dim_color.
+    """
     col = _rcol(color)
+    dim = _rcol(dim_color) if dim_color is not None else pme.fade_color(col, 0.35)
+
+    def _vis(name):
+        if not bone_visible:
+            return True
+        return bool(bone_visible.get(name, True))
+
     if thickness is None or joint_radius is None:
         try:
             xs = [pt.x for pt in bones.values() if pt.x >= 0 and pt.y >= 0]
@@ -169,15 +221,25 @@ def draw_skeleton(bones, bone_connections, color, thickness=None, joint_radius=N
             e = bones[e_name]
             if s.x < 0 or s.y < 0 or e.x < 0 or e.y < 0:
                 continue
-            pme.draw_line(s.x, s.y, e.x, e.y, color=col, thick=thickness)
+            vs, ve = _vis(s_name), _vis(e_name)
+            if vs and ve:
+                pme.draw_line(s.x, s.y, e.x, e.y, color=col, thick=thickness)
+            elif not vs and not ve:
+                pme.draw_line(s.x, s.y, e.x, e.y, color=dim, thick=thickness)
+            else:
+                mx, my = (s.x + e.x) * 0.5, (s.y + e.y) * 0.5
+                if vs:
+                    pme.draw_line(s.x, s.y, mx, my, color=col, thick=thickness)
+                    pme.draw_line(mx, my, e.x, e.y, color=dim, thick=thickness)
+                else:
+                    pme.draw_line(s.x, s.y, mx, my, color=dim, thick=thickness)
+                    pme.draw_line(mx, my, e.x, e.y, color=col, thick=thickness)
     try:
-        conn_bones = set()
-        for s_name, e_name in bone_connections:
-            conn_bones.add(s_name)
-            conn_bones.add(e_name)
+        conn_bones = _conn_set(bone_connections)
         for bname, pt in bones.items():
             if bname in conn_bones and pt.x >= 0 and pt.y >= 0:
-                pme.draw_circle(int(pt.x), int(pt.y), int(joint_radius), color=col)
+                pme.draw_circle(int(pt.x), int(pt.y), int(joint_radius),
+                                color=col if _vis(bname) else dim)
     except Exception:
         pass
 
@@ -194,11 +256,10 @@ def draw_bomb_status_card(*, planted, time_left, total_time=40.0,
         screen_h = globals.SCREEN_HEIGHT
         card_w = 236
         show_defuse = bool(planted and defusing and defuse_left is not None)
-        card_h = 134 if show_defuse else (118 if planted else 104)
+        card_h = 82
         pad_x = 16
         pad_y = 12
-        title_size = 16
-        status_size = 18
+        status_size = 16
         detail_size = 13
         # Позиция: ползунки BombTimerPosX/Y (%, 0 = левый/верхний край,
         # 100 = правый/нижний; окно ЦЕЛИКОМ). Дефолт - прежний жёсткий вид:
@@ -222,63 +283,61 @@ def draw_bomb_status_card(*, planted, time_left, total_time=40.0,
         inner_h = card_h - 2
         pme.draw_rectangle(inner_x, inner_y, inner_w, inner_h, col_bg)
         pme.draw_rectangle(inner_x, inner_y, 3, inner_h, base_accent)
-        title_y = inner_y + pad_y
-        status_y = title_y + title_size + 6
-        detail_y = status_y + status_size + 6
-        detail2_y = detail_y + detail_size + 4
+        # Расчёт y-позиций: обе строки сверху, над прогресс-баром.
+        bar_height = 12
+        bar_bottom_reserve = pad_y + bar_height  # 24 px: bar + его отступ снизу
+        free_top = inner_y + pad_y
 
-        status_text = "PLANTED" if planted else "SAFE"
-        detail_text = ""
-        detail2_text = ""
         show_progress = False
         remaining = 0.0
         bar_total = max(0.01, float(total_time or 40.0))
+        main_text = ""
+        sub_text = ""
+        status_accent = _pcol("#ec4058") if planted else _pcol("#34d399")
 
         if planted:
             if show_defuse:
                 d_left = max(0.0, float(defuse_left))
-                b_left = max(0.0, float(time_left) if (time_left is not None and time_left >= 0) else 0.0)
-                kit = bool(defuse_total is not None and float(defuse_total) <= _KIT_DEFUSE_MAX)
-                if defuse_impossible:
-                    # Дефюз не успевает закончиться до взрыва
-                    status_text = "WON'T FINISH"
-                    status_accent = _pcol("#ec4058")
-                    detail_text = f"defuse {d_left:.1f}s > bomb {b_left:.1f}s"
-                    detail2_text = "bomb detonates first"
-                else:
-                    status_text = "DEFUSING"
-                    status_accent = _pcol("#fbbf24")
-                    detail_text = f"{d_left:.1f}s to defuse ({'kit' if kit else 'no kit'})"
-                    detail2_text = f"bomb: {b_left:.1f}s"
-                # Прогресс-бар показывает остаток дефюза
+                verdict = "Не успевает" if defuse_impossible else "Успевает"
+                status_accent = _pcol("#ec4058") if defuse_impossible else _pcol("#34d399")
+                # Две строки: вердикт и таймер дефьюза. Одной строкой текст
+                # не влезал по ширине карточки (236 px при 16 px шрифте) —
+                # фраза вылезала за рамку.
+                main_text = verdict
+                sub_text = f"Дефюз: {d_left:.1f} сек"
                 remaining = d_left
                 bar_total = max(0.01, float(defuse_total) if defuse_total else 5.0)
                 show_progress = True
             elif time_left < 0:
-                detail_text = "Syncing timer..."
+                main_text = "Установлена"
+                sub_text = "Синхронизация таймера..."
                 show_progress = False
                 remaining = 0.0
             else:
+                main_text = "Установлена"
+                sub_text = f"До взрыва: {int(round(max(0.0, float(time_left))))} сек"
                 remaining = max(0.0, float(time_left))
-                detail_text = f"{int(round(remaining))}s until detonation"
                 show_progress = True
         else:
-            detail_text = "No active bomb detected."
+            main_text = "Безопасно"
+            sub_text = "Бомба не обнаружена"
             show_progress = False
             remaining = 0.0
 
-        _draw_text("BOMB STATUS", inner_x + pad_x, title_y, size=title_size, color=col_title)
-        _draw_text(status_text, inner_x + pad_x, status_y, size=status_size, color=status_accent)
-        _draw_text(detail_text, inner_x + pad_x, detail_y, size=detail_size, color=col_muted)
-        if show_defuse and detail2_text:
-            _draw_text(detail2_text, inner_x + pad_x, detail2_y, size=detail_size, color=col_muted)
+        # Две строки: вердикт/статус сверху, деталь ниже (дефьюз тоже две
+        # строки - одной фразой текст вылезал за границы карточки).
+        status_y = free_top
+        detail_y = status_y + status_size + 4
+        _draw_text(main_text, inner_x + pad_x, status_y, size=status_size, color=status_accent)
+        if sub_text:
+            _draw_text(sub_text, inner_x + pad_x, detail_y, size=detail_size, color=col_muted)
+
         if show_progress:
             total = bar_total
             ratio = max(0.0, min(1.0, remaining / total))
             bar_width = inner_w - pad_x * 2
-            bar_height = 12
             bar_x = inner_x + pad_x
-            bar_y = inner_y + inner_h - pad_y - bar_height
+            bar_y = inner_y + inner_h - bar_bottom_reserve
             pme.draw_rectangle(bar_x, bar_y, bar_width, bar_height, col_bar_bg)
             fill_width = int(round(bar_width * ratio))
             if fill_width > 0:
