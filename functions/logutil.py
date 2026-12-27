@@ -25,12 +25,7 @@ def debug(msg: str) -> None:
             pass
 
 
-def info(msg: str) -> None:
-    if _DEBUG_ENABLED:
-        try:
-            print(msg)
-        except Exception:
-            pass
+info = debug
 
 
 def error(msg: str) -> None:

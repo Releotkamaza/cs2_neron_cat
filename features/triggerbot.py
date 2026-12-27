@@ -13,7 +13,6 @@ import win32gui
 from functions import memfuncs
 from functions import gameinput
 from functions import logutil
-from functions import calculations
 try:
     from features.bvh import trace_ray, get_collision
     from features.esp.visibility import get_visibility
@@ -26,10 +25,7 @@ except Exception:
 from functions.process_watcher import ProcessConnector
 
 
-# Угол (в градусах) между линией прицела и направлением на точку. Нужен, чтобы
-# проверять видимость именно той кости, в которую смотрит прицел, а не всей
-# фигуры: иначе "видна нога за углом" пропускает цель, в которую не попасть.
-# Возвращает None, если геометрия вырождена.
+# Угол (в градусах) между линией прицела и направлением на точку.
 def angle_to_point(eye, fwd, pt) -> "float | None":
     try:
         dx = float(pt.x) - float(eye.x)
@@ -49,9 +45,7 @@ def angle_to_point(eye, fwd, pt) -> "float | None":
     return math.degrees(math.acos(cosang))
 
 
-# Порог, при котором считаем, что прицел смотрит на кость. Целимся в голову -
-# смотрим голову; прицел ушёл с модели (например, мимо из-за отдачи) - падаем
-# на обычную any-проверку по телу.
+# Порог, при котором считаем, что прицел смотрит на кость.
 _TRIG_AIM_FOV_DEG = 12.0
 
 # Сколько после своего клика не считать ЛКМ "чужой": клик держится 18-40 мс
@@ -77,9 +71,8 @@ def _vis_log(line):
     """
     path = None
     try:
-        # globals - корневой модуль проекта, не functions.globals
-        # (пакета functions/globals.py не существует; раньше импорт молча
-        # падал, и писатель всегда возвращал False).
+        # globals - корневой модуль проекта, не functions.globals (пакета functions/globals.py не
+        # существует; раньше импорт молча падал, и писатель всегда возвращал False).
         import globals as _gl
         path = _gl.log_path("trig_vis.log")
         if not path and getattr(_gl, "FILE_LOGS", False):
@@ -111,9 +104,8 @@ class Vector3:
 MIN_VALID_PTR = 0x1000
 MAX_VALID_PTR = 0x7FFFFFFFFFFF
 
-# ==================== Структурные константы entity-листа ====================
+# --- Структурные константы entity-листа ---
 # Единая конвенция проекта (шапки features/esp/core.py, features/noscopedot.py).
-# Магические числа 0x3FFF/прочие из старой копипасты выровнены на канон.
 ENT_BUCKET_STEP = 0x8      # шаг бакетов entity list
 ENT_IDENTITY = 0x10        # смещение CEntityIdentity в слоте
 ENT_STRIDE = 112           # stride слота (контроллеры и павны)
@@ -127,7 +119,7 @@ BONE_SPAN = 27             # старший используемый индек�
 def valid_ptr(ptr):
     try:
         ptr = int(ptr)
-    except:
+    except Exception:
         return False
     return MIN_VALID_PTR <= ptr <= MAX_VALID_PTR
 
@@ -138,7 +130,7 @@ def safe_read_ptr(process, address):
     try:
         ptr = memfuncs.ProcMemHandler.ReadPointer(process, address)
         return ptr if valid_ptr(ptr) else 0
-    except:
+    except Exception:
         return 0
 
 
@@ -147,7 +139,7 @@ def safe_read_int(process, address, default=0):
         return default
     try:
         return memfuncs.ProcMemHandler.ReadInt(process, address)
-    except:
+    except Exception:
         return default
 
 
@@ -161,7 +153,7 @@ def safe_read_vec(process, address):
         if not (math.isfinite(vec.x) and math.isfinite(vec.y) and math.isfinite(vec.z)):
             return None
         return Vector3(vec.x, vec.y, vec.z)
-    except:
+    except Exception:
         return None
 
 
@@ -211,7 +203,7 @@ def read_head_center(process, boneMatrix):
 def to_float(value, default=0.0):
     try:
         return float(value)
-    except:
+    except Exception:
         return default
 
 
@@ -226,7 +218,7 @@ def to_bool(value, default=False):
         if isinstance(value, str):
             return value.strip().lower() in ("1", "true", "yes", "on", "enabled")
         return bool(value)
-    except:
+    except Exception:
         return default
 
 
@@ -253,10 +245,17 @@ def resolve_trigger_mode(opts):
     except Exception:
         mode = ""
     if mode:
-        return (mode != "Выкл",
-                mode == "Releotkamaza",
-                mode == "Mixed",
-                mode == "BVH")
+        # Белый список: любая посторонняя строка (старый ключ, мусор, недописанный хоткей) раньше включала
+        # триггер в режиме классики. Неизвестный режим теперь = выключено.
+        if mode == "SadraKhorami":
+            return (True, False, False, False)
+        if mode == "Releotkamaza":
+            return (True, True, False, False)
+        if mode == "Mixed":
+            return (True, False, True, False)
+        if mode == "BVH":
+            return (True, False, False, True)
+        return (False, False, False, False)
     try:
         return (to_bool(opts.get("EnableTriggerbot", False), False),
                 to_bool(opts.get("TriggerbotWallbang", False), False),
@@ -266,15 +265,8 @@ def resolve_trigger_mode(opts):
         return (False, False, False, False)
 
 
-# ==================== Реакция триггера (TriggerbotDelay*) ====================
-# Раньше это жило в functions/gameinput.py и там же была жёсткая таблица
-# TRIGGER_DELAY_STEPS. Убрано: gameinput отвечает только за импуты, режим и
-# таблицу задержки читает триггер. Никаких "запасных" кривых по дистанции -
-# если настроек нет, работает безопасный откат LEGACY (битые/неизвестные
-# данные не должны выглядеть как настройка пользователя).
-#
-# Внутренние id режимов пишет GUI (_config_combo_map): в конфиге строки,
-# в списке - русские подписи.
+# --- Реакция триггера (TriggerbotDelay*) ---
+# Убрано: gameinput отвечает только за импуты, режим и таблицу задержки читает триггер.
 DELAY_MODE_STATIC = "static"
 DELAY_MODE_RANGE = "range"
 DELAY_MODE_DISTANCE = "distance"
@@ -394,11 +386,9 @@ def resolve_trigger_delay(opts, distance=None):
     return random.uniform(LEGACY_DELAY_MIN_MS, LEGACY_DELAY_MAX_MS)
 
 
-# ==================== Оффсеты из дампа (без хардкода) ====================
-# ВНИМАНИЕ (флаг на будущее): плоский словарь "имя -> первое вхождение" -
-# запрещённый проектом паттерн (C_Chicken/C_EconEntity). Сейчас не стреляет,
-# потому что _need берёт значения из dataclass приоритетно, дамп - только
-# фоллбек. Пины (класс, поле) - отдельной задачей, по свежему дампу.
+# --- Оффсеты из дампа (без хардкода) ---
+# ВНИМАНИЕ (флаг на будущее): плоский словарь "имя -> первое вхождение" - запрещённый проектом
+# паттерн (C_Chicken/C_EconEntity).
 
 _json_cache = {}
 
@@ -446,14 +436,10 @@ _SCHEMA = _schema_fields_flat()
 
 
 def TriggerbotThreadFunction(Options, Offsets, Runtime=None):
-    # Диагностика: строка "start" пишется ДО подключения к игре. Если после
-    # прогона в trig_vis.log нет даже её - процесс триггера не стартовал
-    # (упал/не перезапущен), и искать гейты дальше бессмысленно.
+    # Диагностика: строка "start" пишется ДО подключения к игре.
     _vis_log("t=%.1f start pid=%d" % (time.time(), os.getpid()))
-    # Точность sleep: без этого time.sleep(0.005) на деле 5-15.6 мс
-    # (гранулярность системного таймера Windows). 1 мс делает каденцию
-    # предсказуемой. Действует, пока процесс воркера жив, при выходе
-    # снимается само.
+    # Точность sleep: без этого time.sleep(0.005) на деле 5-15.6 мс (гранулярность системного таймера
+    # Windows). 1 мс делает каденцию предсказуемой.
     try:
         ctypes.windll.winmm.timeBeginPeriod(1)
     except Exception:
@@ -537,8 +523,8 @@ def TriggerbotThreadFunction(Options, Offsets, Runtime=None):
         print(msg)
         logutil.debug(msg)
 
-    # 5 мс каденция: средняя задержка реакции на появление цели ~2.5 мс.
-    # Чтений в цикле - единицы, CPU-цена нулевая (timeBeginPeriod выше).
+    # 5 мс каденция: средняя задержка реакции на появление цели ~2.5 мс. Чтений в цикле - единицы,
+    # CPU-цена нулевая (timeBeginPeriod выше).
     LOOP_SLEEP = 0.005
     WALLBANG_EXTRA_SLEEP = 0.004
 
@@ -546,24 +532,20 @@ def TriggerbotThreadFunction(Options, Offsets, Runtime=None):
     last_gc_time = 0.0
     last_shot_time = 0.0
     bvh_ts = 0.0
+    bvh_need_last = None    # последнее значение _LD.set_needed (не дёргать IPC каждый цикл)
 
-    # Диагностика триггера (trig_vis.log раз в 5 с). Не только видимость:
-    # в живом прогоне нужно отличать причины "не стреляет" - нет ли цели под
-    # прицелом (no_cid), потерян фокус (focus), зажата ЛКМ (lmb), режим выкл
-    # (off), и держится ли в это время кнопка аима (aim). Без этих счётчиков
-    # симптому "при зажатии аима не стреляет" по логам не поверить.
+    # Диагностика триггера (trig_vis.log раз в 5 с).
     tb_vis_stats = {"calls": 0, "visible": 0, "hidden": 0, "no_cid": 0,
                     "focus": 0, "lmb": 0, "clicks": 0, "off": 0, "aim": 0,
-                    "loops": 0}
+                    "loops": 0, "no_view": 0}
     tb_vis_ts = 0.0
 
-    # IPC-кэш настроек: Options (Manager.dict) - RPC на каждый .get(),
-    # до 6 get за цикл хоронили каденцию. Перечитывается одним .items()
-    # раз в 100 мс (правило проекта: в мс-циклах только локальные копии).
+    # IPC-кэш настроек: Options (Manager.dict) - RPC на каждый .get(), до 6 get за цикл хоронили
+    # каденцию.
     opts_cache = {}
     opts_ts = 0.0
-    # Смоки - Manager-атрибут: чтение каждый цикл (5 мс) было бы IPC-ударом,
-    # поэтому обновляем вместе с настройками (раз в 100 мс).
+    # Смоки - Manager-атрибут: чтение каждый цикл (5 мс) было бы IPC-ударом, поэтому обновляем вместе
+    # с настройками (раз в 100 мс).
     smokes_cache = None
 
     # Кэш фокуса окна: GetWindowText - оконное сообщение, до ~1 мс.
@@ -586,7 +568,7 @@ def TriggerbotThreadFunction(Options, Offsets, Runtime=None):
                         bvh_ok = -1
                     _vis_log(
                         "t=%.1f loops=%d off=%d focus=%d no_cid=%d"
-                        " lmb=%d clicks=%d aim=%d"
+                        " lmb=%d clicks=%d aim=%d noview=%d"
                         " calls=%d visible=%d hidden=%d bvh=%d"
                         " map=%s"
                         % (now, tb_vis_stats["loops"],
@@ -596,6 +578,7 @@ def TriggerbotThreadFunction(Options, Offsets, Runtime=None):
                            tb_vis_stats["lmb"],
                            tb_vis_stats["clicks"],
                            tb_vis_stats["aim"],
+                           tb_vis_stats["no_view"],
                            tb_vis_stats["calls"],
                            tb_vis_stats["visible"],
                            tb_vis_stats["hidden"], bvh_ok,
@@ -603,7 +586,7 @@ def TriggerbotThreadFunction(Options, Offsets, Runtime=None):
                 except Exception as e:
                     print("[triggerbot] trig_vis.log: сбор строки: %r" % (e,))
                 for _k in ("calls", "visible", "hidden", "no_cid", "focus",
-                           "lmb", "clicks", "off", "aim", "loops"):
+                           "lmb", "clicks", "off", "aim", "loops", "no_view"):
                     tb_vis_stats[_k] = 0
 
             if now - opts_ts >= 0.1:
@@ -625,31 +608,27 @@ def TriggerbotThreadFunction(Options, Offsets, Runtime=None):
                 gc.collect(0)
                 last_gc_time = now
 
-            # Режим триггера (см. resolve_trigger_mode): строка TriggerbotMode -
-            # источник истины, производные bool-ключи - fallback. Хоткей
-            # обновляет только строку, поэтому ранее режим "залипал".
+            # Режим триггера (см. resolve_trigger_mode): строка TriggerbotMode - источник истины, производные
+            # bool-ключи - fallback.
             tb_enabled, wb_flag, mx_flag, bvh_flag = resolve_trigger_mode(opts)
 
-            # Проверка видимости включается галочкой «Проверка на видимость»
-            # (EnableTriggerbotVisibilityCheck) и едина для всех режимов
-            # триггера: данные берутся из общего visibility.get_visibility.
-            # Режим "BVH" по описанию resolve_trigger_mode - это "прицельный +
-            # явная проверка видимости", но раньше флаг bvh_flag нигде не
-            # использовался: режим молча работал как обычный прицельный, без
-            # проверки. Теперь флаг включает её.
+            # Проверка видимости включается галочкой «Проверка на видимость» (EnableTriggerbotVisibilityCheck)
+            # и едина для всех режимов триггера: данные берутся из общего…
             use_visibility = bvh_flag or to_bool(
                 opts.get("EnableTriggerbotVisibilityCheck", False), False)
-            try:
-                from features.bvh.map_loader import LOADER as _LD
-                _LD.set_needed(bool(tb_enabled and use_visibility),
-                               owner="triggerbot")
-            except Exception:
-                pass
+            # map_loader - Manager-объект: дёргать set_needed каждый цикл
+            # (5 мс) незачем, меняем только при смене значения.
+            _need_bvh = bool(tb_enabled and use_visibility)
+            if _need_bvh != bvh_need_last:
+                bvh_need_last = _need_bvh
+                try:
+                    from features.bvh.map_loader import LOADER as _LD
+                    _LD.set_needed(_need_bvh, owner="triggerbot")
+                except Exception:
+                    pass
 
-            # BVH в процессе триггера: main.py тикает ensure_map_loaded только
-            # в СВОЁМ процессе, а у триггера своя копия LOADER. Без этого
-            # get_visibility в триггере всегда fail-open (все цели "видимы").
-            # Раз в 5 с, как в main.py; сама сборка идёт в фоне.
+            # BVH в процессе триггера: main.py тикает ensure_map_loaded только в СВОЁМ процессе, а у триггера
+            # своя копия LOADER.
             if use_visibility and now - bvh_ts >= 5.0:
                 bvh_ts = now
                 try:
@@ -691,10 +670,8 @@ def TriggerbotThreadFunction(Options, Offsets, Runtime=None):
                     focus_strikes = 0
                     focus_ok = True
                 else:
-                    # Строгое равенство "Counter-Strike 2" и сброс с первого
-                    # промаха давали полную остановку стрельбы, если заголовок
-                    # на миг отличался (загрузка карты, уведомление). Теперь
-                    # как в ESP: подстрока + один промах переживаем.
+                    # Строгое равенство "Counter-Strike 2" и сброс с первого промаха давали полную остановку стрельбы,
+                    # если заголовок на миг отличался (загрузка карты, уведомление).
                     focus_strikes += 1
                     focus_ok = focus_strikes < 2
             if not focus_ok:
@@ -717,13 +694,8 @@ def TriggerbotThreadFunction(Options, Offsets, Runtime=None):
                 time.sleep(LOOP_SLEEP)
                 continue
 
-            # Тиммейт-проверки (2026-10-19), НЕ зависят от режима триггера:
-            #   no_team_fire - "не стрелять по тиммейтам": цель и кандидаты
-            #     скана по углам отбрасываются по команде (иначе можно бить
-            #     своих в любом режиме);
-            #   crosshair_team_check - "не стрелять, если в прицеле тиммейт":
-            #     сверка m_iIDEntIndex, когда цель взята скан-по-углам.
-            # Вторая не имеет смысла без первой (в GUI выключается вместе).
+            # Тиммейт-проверки (2026-10-19), НЕ зависят от режима триггера: no_team_fire - "не стрелять по
+            # тиммейтам": цель и кандидаты скана по углам отбрасываются по команде (иначе можно бить…
             no_team_fire = to_bool(opts.get("EnableTriggerbotTeamCheck", True), True) and bool(o_team)
             crosshair_team_check = (
                 no_team_fire and bool(o_id_ent_index)
@@ -731,12 +703,8 @@ def TriggerbotThreadFunction(Options, Offsets, Runtime=None):
             require_ground = to_bool(opts.get("TriggerbotRequireGround", True), True) and bool(o_flags)
             speed_threshold = to_float(opts.get("TriggerbotSpeedThreshold", 5.0), 5.0) if o_velocity else 0.0
 
-            # eye_pos нужен ТОЛЬКО скану по углам (Releotkamaza/Mixed):
-            # view_offset читаем, только когда он реально понадобится.
-            #   wallbang_mode - чистый автоволл (TriggerbotWallbang);
-            #   mixed_mode    - классика + автоволл как страховка
-            #                   (TriggerbotMixed, 2026-10-19).
-            # Если включены оба флага (не должно), приоритет у чистого автоволла.
+            # eye_pos нужен ТОЛЬКО скану по углам (Releotkamaza/Mixed): view_offset читаем, только когда он
+            # реально понадобится. wallbang_mode - чистый автоволл (TriggerbotWallbang); mixed_mode…
             wallbang_mode = False
             mixed_mode = False
             eye_pos = None
@@ -745,9 +713,8 @@ def TriggerbotThreadFunction(Options, Offsets, Runtime=None):
                 mixed_mode = not wb_flag
                 view_offset = safe_read_vec(process, local_pawn + o_view_offset)
                 if view_offset is None:
-                    # Чистому автоволлу без глаза работать нечем. В Mixed
-                    # классика самодостаточна - кадр не теряем, скан
-                    # просто не выполняется.
+                    # Чистому автоволлу без глаза работать нечем. В Mixed классика самодостаточна - кадр не теряем,
+                    # скан просто не выполняется.
                     if wallbang_mode:
                         time.sleep(LOOP_SLEEP)
                         continue
@@ -777,9 +744,8 @@ def TriggerbotThreadFunction(Options, Offsets, Runtime=None):
                 # ОБЫЧНЫЙ режим: через m_iIDEntIndex
                 local_id = safe_read_int(process, local_pawn + o_id_ent_index, 0)
                 if local_id <= 0:
-                    # Перекрестье не на игроке: либо мимо, либо аим ещё не
-                    # довёл. Счётчик нужен, чтобы в логе видеть "аим двигает
-                    # прицел, цель под перекрестьем пропадает".
+                    # Перекрестье не на игроке: либо мимо, либо аим ещё не довёл. Счётчик нужен, чтобы в логе видеть
+                    # "аим двигает прицел, цель под перекрестьем пропадает".
                     tb_vis_stats["no_cid"] += 1
                 if local_id > 0:
                     entlist = safe_read_ptr(process, client + o_entity_list)
@@ -803,9 +769,8 @@ def TriggerbotThreadFunction(Options, Offsets, Runtime=None):
                                             (t_origin.y - local_origin.y) ** 2 +
                                             (t_origin.z - local_origin.z) ** 2
                                         )
-                # В Mixed скан по углам должен получить шанс, даже если
-                # классика нашла тиммейта (по нему стрелять нельзя) -
-                # поэтому отсеиваем команду классической цели сразу.
+                # В Mixed скан по углам должен получить шанс, даже если классика нашла тиммейта (по нему стрелять
+                # нельзя) - поэтому отсеиваем команду классической цели сразу.
                 if no_team_fire and valid_ptr(target):
                     tgt_team = safe_read_int(process, target + o_team, 0)
                     me_team_local = safe_read_int(process, local_pawn + o_team, 0)
@@ -895,9 +860,11 @@ def TriggerbotThreadFunction(Options, Offsets, Runtime=None):
                     if hp <= 0 or hp > 100:
                         continue
 
-                    if no_team_fire and me_team != 0:
+                    if no_team_fire:
+                        # Чужие (2/3) и сравнение с известной своей командой; раньше при me_team == 0 фильтр команды
+                        # отключался целиком, и в скан попадали зрители/наблюдатели.
                         tgt_team = safe_read_int(process, pawn + o_team, 0)
-                        if tgt_team not in (2, 3) or tgt_team == me_team:
+                        if tgt_team not in (2, 3) or (me_team != 0 and tgt_team == me_team):
                             continue
 
                     sceneNode = safe_read_ptr(process, pawn + o_scene_node)
@@ -950,10 +917,11 @@ def TriggerbotThreadFunction(Options, Offsets, Runtime=None):
                     target = best_target
                     target_hp = best_hp
                     target_dist = best_dist
-                    # Голова ИМЕННО лучшей цели, а не последнего павна в цикле:
-                    # иначе видимость (и грудь/таз) считалась бы по чужому телу.
-                    target_pos = best_head if best_head is not None else head_pos
-                    target_from_scan = True
+                    # Голова ИМЕННО лучшей цели, а не последнего павна в цикле: иначе видимость (и грудь/таз)
+                    # считалась бы по чужому телу. best_head всегда выставлен вместе с best_target (лучше…
+                    if best_head is not None:
+                        target_pos = best_head
+                        target_from_scan = True
 
                 time.sleep(WALLBANG_EXTRA_SLEEP)
 
@@ -964,9 +932,8 @@ def TriggerbotThreadFunction(Options, Offsets, Runtime=None):
                     target = None
                     target_hp = 0
 
-            # «Не стрелять, если в прицеле тиммейт» (EnableTriggerbotCrosshairTeamCheck):
-            # применимо, когда цель взята скан-по-углам - проверяем, кто стоит
-            # под перекрестьем (m_iIDEntIndex), и при живом не-враге молчим.
+            # «Не стрелять, если в прицеле тиммейт» (EnableTriggerbotCrosshairTeamCheck): применимо, когда
+            # цель взята скан-по-углам - проверяем, кто стоит под перекрестьем (m_iIDEntIndex), и…
             if crosshair_team_check and target_from_scan and valid_ptr(target):
                 cross_id = safe_read_int(process, local_pawn + o_id_ent_index, 0)
                 if cross_id > 0:
@@ -993,11 +960,17 @@ def TriggerbotThreadFunction(Options, Offsets, Runtime=None):
                 time.sleep(LOOP_SLEEP)
                 continue
 
-            # Единая проверка видимости цели (та же, что у ESP и аима):
-            # дым — всегда, BVH — по геометрии карты с кэшем по павну.
-            # Выполняется только при включённой галочке проверки видимости.
-            view_offset = (safe_read_vec(process, local_pawn + o_view_offset)
-                           if use_visibility else None)
+            # Единая проверка видимости цели (та же, что у ESP и аима): дым — всегда, BVH — по геометрии карты
+            # с кэшем по павну. Выполняется только при включённой галочке проверки видимости.
+            view_offset = None
+            if use_visibility:
+                view_offset = safe_read_vec(process, local_pawn + o_view_offset)
+                if view_offset is None:
+                    # Проверка видимости включена, но смещение глаз не
+                    # прочиталось: не стреляем вслепую (fail-closed), пропуск.
+                    tb_vis_stats["no_view"] += 1
+                    time.sleep(LOOP_SLEEP)
+                    continue
             if view_offset is not None and target_pos is not None:
                 local_eye = Vector3(
                     local_origin.x + view_offset.x,
@@ -1007,25 +980,14 @@ def TriggerbotThreadFunction(Options, Offsets, Runtime=None):
                 smokes = smokes_cache
                 try:
                     if get_visibility is not None:
-                        # target_pos = m_vOldOrigin - это НИЗ модели (ноги).
-                        # Луч в ноги упирается в подоконник/ящик/ступень, хотя
-                        # голова над укрытием видна -> ложное "не видно", и
-                        # триггер молчит. Замер по геометрии (случайные пары
-                        # точек на картах, луч от глаз): de_nuke 5% видимых
-                        # лучей в ноги против 12% в голову (x2.4), de_dust2
-                        # 10% против 33% (x3.3), de_mirage 17% против 38%.
-                        # Поэтому проверяем ТЕЛО как ESP: голова и таз, а
-                        # get_visibility сам добавляет грудь и боковые точки
-                        # (visibility.body_visibility_points); видно, если
-                        # видна хоть одна точка.
+                        # target_pos = m_vOldOrigin - это НИЗ модели (ноги). Луч в ноги упирается в
+                        # подоконник/ящик/ступень, хотя голова над укрытием видна -> ложное "не видно", и триггер молчит.
                         hz = float(view_offset.z)
                         if not (0.0 < hz <= 96.0):
                             hz = 64.0
                         if target_from_scan:
-                            # wallbang/mixed: цель уже пришла как центр головы
-                            # (read_head_center) - второй раз поднимать нельзя,
-                            # иначе луч уйдёт в воздух над моделью и "видно"
-                            # станет ложным.
+                            # wallbang/mixed: цель уже пришла как центр головы (read_head_center) - второй раз поднимать
+                            # нельзя, иначе луч уйдёт в воздух над моделью и "видно" станет ложным.
                             head_pt = Vector3(target_pos.x, target_pos.y,
                                               target_pos.z)
                             chest_pt = Vector3(target_pos.x, target_pos.y,
@@ -1040,16 +1002,8 @@ def TriggerbotThreadFunction(Options, Offsets, Runtime=None):
                             pelvis_pt = Vector3(target_pos.x, target_pos.y,
                                                 target_pos.z + hz * 0.4)
 
-                        # Наводка по логике видимости: any, а не all (all не
-                        # выстрелит никогда, если ноги за ящиком - это уже так
-                        # и есть, см. bvh_points_visible). Дальше - точнее:
-                        # проверяем ту часть тела, в которую реально смотрит
-                        # прицел. any по всем 9 точкам даёт false positive
-                        # (видна нога за углом, а прицел в голову за стеной),
-                        # поэтому берём точку с минимальным углом от линии
-                        # прицела и проверяем её; если прицел ни на одну кость
-                        # не смотрит (углы не прочитались/сбой) - обычная
-                        # any-проверка по телу.
+                        # Наводка по логике видимости: any, а не all (all не выстрелит никогда, если ноги за ящиком - это
+                        # уже так и есть, см. bvh_points_visible).
                         aim_pt = None
                         if angle_to_point is not None and (o_view_angles or o_eye_angles):
                             va = None
@@ -1118,16 +1072,11 @@ def TriggerbotThreadFunction(Options, Offsets, Runtime=None):
                 time.sleep(0.01)
                 continue
 
-            # Гейт "не стрелять, если игрок сам держит ЛКМ": иначе триггер
-            # накладывался бы на ручную стрельбу. Но свой же клик тоже виден
-            # в GetAsyncKeyState - если ЛКМ "зажата" дольше, чем длится наш
-            # клик (18-40 мс, gameinput.CLICK_HOLD_*), это точно не мы, а
-            # если меньше - не блокируем.
+            # Гейт "не стрелять, если игрок сам держит ЛКМ": иначе триггер накладывался бы на ручную стрельбу.
             _lmb_ours = (now - last_shot_time) < (CLICK_SELF_IGNORE_SEC)
             if not win32api.GetAsyncKeyState(0x01) or _lmb_ours:
-                # Реакция перед кликом: режим и числа задаёт GUI
-                # (TriggerbotDelay*, вкладка Triggerbot), сама формула -
-                # resolve_trigger_delay() в этом же файле (по дистанции).
+                # Реакция перед кликом: режим и числа задаёт GUI (TriggerbotDelay*, вкладка Triggerbot), сама
+                # формула - resolve_trigger_delay() в этом же файле (по дистанции).
                 delay_ms = resolve_trigger_delay(opts, target_dist)
                 gameinput.LeftClick(delay_ms=delay_ms)
                 last_shot_time = time.time()

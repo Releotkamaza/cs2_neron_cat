@@ -11,12 +11,8 @@ import random
 import os
 
 
-# ==================== Диагностика (aim_dbg.log) ====================
-# Цель: понять случай "с Deagle при зажатой клавише аима не стреляет, с AK
-# стреляет". Аим кликов не делает вообще (только движение мыши), поэтому
-# важно знать две вещи: видит ли Windows физическое нажатие ЛКМ, пока зажата
-# клавиша аима, и сколько движения мыши аим успевает вставить между кадрами.
-# Лог маленький: смена состояния ЛКМ + сводка раз в секунду.
+# --- Диагностика (aim_dbg.log) ---
+# Цель: понять случай "с Deagle при зажатой клавише аима не стреляет, с AK стреляет".
 _AIM_DBG = {
     "lmb_prev": 0,
     "presses": 0,
@@ -33,8 +29,8 @@ _AIM_DBG = {
 
 def _aim_dbg_path():
     try:
-        # globals - корневой модуль (functions.globals не существует;
-        # прежний импорт молча падал и лог не создавался даже при FILE_LOGS).
+        # globals - корневой модуль (functions.globals не существует; прежний импорт молча падал и лог не
+        # создавался даже при FILE_LOGS).
         p = globals.log_path("aim_dbg.log")
         if p:
             return p
@@ -113,14 +109,7 @@ def _aim_dbg_tick(has_target, moved_px):
 def is_valid_address(address):
 	return address is not None and 0x10000 < address < 0x7FFFFFFFFFFF
 
-# GUI sends the label "Head"/"Neck"/"Torso"/"Leg" (case-insensitive) or a
-# legacy int slot 0..3. Map to a valid skeleton index read via BONE_ARRAY_OFF
-# (0x80), 32-byte records. "Head" is the single head bone: index 7 ==
-# BONE_HEAD_FALLBACK (features/esp/core.py; same fallback as
-# triggerbot.read_head_center). The old code referenced
-# PLAYER_BONES["head"] / ["seck_0"] / ["spine_2"] which DO NOT EXIST in
-# PLAYER_BONES -> KeyError on every call -> the whole Aimbot_Update fell into
-# except and aim never worked.
+# GUI sends the label "Head"/"Neck"/"Torso"/"Leg" (case-insensitive) or a legacy int slot 0..3.
 _AIM_BONE_BY_NAME = {
     "head":  7,
     "neck":  PLAYER_BONES["neck"],        # 6
@@ -147,6 +136,7 @@ def ResolveBoneToID(selectedIndex):
 
 
 _last_update_time = time.perf_counter()
+_sens_warn_next = [0.0]   # троттлинг предупреждения о fallback-чувствительности
 def Aimbot_Update(processHandle, clientBaseAddress, Offsets, Options, Runtime=None):
 	m_flIntervalPerTick = 0.015625
 	global _last_update_time
@@ -194,8 +184,14 @@ def Aimbot_Update(processHandle, clientBaseAddress, Offsets, Options, Runtime=No
 				if pawn == localPawn:
 					continue
 
-				lifestate = memfuncs.ProcMemHandler.ReadInt(processHandle, pawn + Offsets.offset.m_lifeState)
-				if lifestate != 256:
+    # m_lifeState - ОДИН байт (852, следом m_bTakesDamage 853): жив = байт 0. ReadInt даёт младший
+    # байт + соседнее поле (256 = 0x100 = байт0=0, байт1=1) - маскируем младший байт.
+				try:
+					lifestate = memfuncs.ProcMemHandler.ReadBytes(
+						processHandle, pawn + Offsets.offset.m_lifeState, 1)
+					if not lifestate or lifestate[0] != 0:
+						continue
+				except Exception:
 					continue
 
 				team = memfuncs.ProcMemHandler.ReadInt(processHandle, pawn + Offsets.offset.m_iTeamNum)
@@ -207,9 +203,8 @@ def Aimbot_Update(processHandle, clientBaseAddress, Offsets, Options, Runtime=No
 				headPos = memfuncs.ProcMemHandler.ReadVec(processHandle, boneMatrix + (AimBoneID * 32))
 				origin = memfuncs.ProcMemHandler.ReadVec(processHandle, pawn + Offsets.offset.m_vOldOrigin)
 
-				# Единая проверка видимости (та же, что у ESP и триггера):
-				# дым — всегда, BVH — по геометрии карты с общим кэшем по
-				# павну. Маска засвета больше не используется.
+    # Единая проверка видимости (та же, что у ESP и триггера): дым — всегда, BVH — по геометрии карты
+    # с общим кэшем по павну. Маска засвета больше не используется.
 				if Options["EnableAimbotVisibilityCheck"]:
 					try:
 						_eye = Vector3(localOrigin.x + localView.x,
@@ -287,42 +282,42 @@ def Aimbot_Update(processHandle, clientBaseAddress, Offsets, Options, Runtime=No
 			crosshairX = globals.SCREEN_WIDTH / 2.0
 			crosshairY = globals.SCREEN_HEIGHT / 2.0
 
-			sensitivityBase = memfuncs.ProcMemHandler.ReadPointer(processHandle, clientBaseAddress + Offsets.offset.dwSensitivity)
+   # dwSensitivity отсутствует в свежих дампах (0 из _safe_offset):
+   # не читаем clientBase+0 как указатель; warning не чаще раза в 60 с.
 			sensitivity = 0.0
-			if sensitivityBase and sensitivityBase >= 0x10000:
-				sensitivity = memfuncs.ProcMemHandler.ReadFloat(processHandle, sensitivityBase + Offsets.offset.dwSensitivity_sensitivity)
+			_sens_off = int(getattr(Offsets.offset, "dwSensitivity", 0) or 0)
+			_sens_fld = int(getattr(Offsets.offset, "dwSensitivity_sensitivity", 0) or 0)
+			if _sens_off and _sens_fld:
+				sensitivityBase = memfuncs.ProcMemHandler.ReadPointer(processHandle, clientBaseAddress + _sens_off)
+				if sensitivityBase and sensitivityBase >= 0x10000:
+					sensitivity = memfuncs.ProcMemHandler.ReadFloat(processHandle, sensitivityBase + _sens_fld)
 			sens_ok = True
 			if (not sensitivity or sensitivity < 0.05 or sensitivity > 100.0):
-				logging.warning(
-					"aimbot: c_sens %s not in plausible window [0.05, 100];"
-					" using user-tunable fallback gain (stale/zero dwSensitivity?)", sensitivity)
+				if time.monotonic() >= _sens_warn_next[0]:
+					_sens_warn_next[0] = time.monotonic() + 60.0
+					logging.warning(
+						"aimbot: c_sens %s not in plausible window [0.05, 100];"
+						" using user-tunable fallback gain (stale/zero dwSensitivity?)", sensitivity)
 				sensitivity = float(Options.get("AimbotSensitivity", 1.0) or 1.0)
 				sens_ok = False
 
-			# Пересчёт в «тики» мыши делается в самом конце (gain), поэтому
-			# здесь работаем только в экранных пикселях.
+   # Пересчёт в «тики» мыши делается в самом конце (gain), поэтому
+   # здесь работаем только в экранных пикселях.
 
-			# Хуманизация движения прицела (всегда активна): экспоненциальное
-			# доведение + ветер/overshoot/тремор — см. _human_aim_move.
-			# Скорость задаётся AimbotSmoothing (1..10): чем выше — медленнее.
+   # Хуманизация движения прицела (всегда активна): экспоненциальное доведение +
+   # ветер/overshoot/тремор — см. _human_aim_move.
 			nextPos = _human_aim_move(
 				Vector2(crosshairX, crosshairY),
 				Vector2(bestEntity2D.x, bestEntity2D.y),
 				Options,
 			)
 
-			# Экранные пиксели -> «тики» мыши. Игра крутит вид на
-			# m_yaw(=0.022°)*sensitivity за тик, а угол на пиксель экрана =
-			# fov_гориз / ширина. Без этого перевода шаг аима был не в тех
-			# единицах: при sens>1 прицел перелетал, при sens<1 не доводил —
-			# тот самый промах на 20-30°. Считаем от ПЕРЕКРЕСТЬЯ (центр
-			# экрана): bestEntity2D посчитан текущей view-matrix.
+   # Экранные пиксели -> «тики» мыши. Игра крутит вид на m_yaw(=0.022°)*sensitivity за тик, а угол на
+   # пиксель экрана = fov_гориз / ширина.
 			gain = _screen_px_to_mouse_gain(sensitivity)
 			if not sens_ok:
-				# Чувствительность не прочиталась: точный перевод пиксель->
-				# тик посчитать нельзя, а завышенный гейн дал бы перелёт
-				# (фракция*гейн > 1 - колебания вокруг цели). Ограничиваем
-				# шаг до «1 тик на пиксель» - тогда недоводка, но не промах.
+    # Чувствительность не прочиталась: точный перевод пиксель-> тик посчитать нельзя, а завышенный
+    # гейн дал бы перелёт (фракция*гейн > 1 - колебания вокруг цели).
 				gain = min(gain, 1.0)
 			gameinput.moveMouseDelta(
 				(nextPos.x - crosshairX) * gain,
@@ -348,18 +343,15 @@ _aimbot_wind_mouse = {              # состояние WindMouse между к
     "active": False,
 }
 
-# ==================== Хуманизация движения прицела ====================
-# Параметры (все из Options, с разумными дефолтами). Хуманизация всегда
-# активна; отключение не требуется — дефолты мягкие, движение близко к
-# линейному smoothing при малых значениях ветра/тремора.
+# --- Хуманизация движения прицела ---
+# Параметры (все из Options, с разумными дефолтами).
 _AIM_OVERSHOOT_DEFAULT = 0.12   # доля пути для промаха/доводки
 _AIM_TREMOR_DEFAULT = 0.06      # амплитуда микродрожания (пиксели)
 _AIM_WIND_DEFAULT = 0.35        # сила случайного ветра WindMouse
 _AIM_GRAVITY_DEFAULT = 0.85     # коэффициент притяжения к цели
 _AIM_FRICTION_DEFAULT = 0.88    # трение (замедление в конце)
 
-# Источниковский yaw: сколько ГРАДУСОВ поворота даёт один «тик» мыши при
-# sensitivity = 1 (m_yaw=0.022 в CS2). Дальше градусы умножаются на c_sens.
+# Источниковский yaw: сколько ГРАДУСОВ поворота даёт один «тик» мыши при.
 _CS2_YAW_DEG_PER_COUNT = 0.022
 # Горизонтальный FOV Counter-Strike 2: 90° на 4:3, шире на широком экране.
 _CS2_BASE_FOV_H_43 = 90.0
@@ -381,7 +373,7 @@ def _screen_fov_h():
 	if _fov_h_cache["key"] == key:
 		return _fov_h_cache["fov"]
 	aspect = max(0.25, min(4.0, w / max(h, 1.0)))
-	# tan(45°) = 1 — вертикальная половина угла для 4:3 при 90° горизонтали.
+ # tan(45°) = 1 — вертикальная половина угла для 4:3 при 90° горизонтали.
 	fov_v_half = math.atan((1.0 / (4.0 / 3.0)))
 	fov_h = 2.0 * math.degrees(math.atan(aspect * math.tan(fov_v_half)))
 	_fov_h_cache["key"] = key
@@ -405,8 +397,8 @@ def _screen_px_to_mouse_gain(sensitivity):
 	sens = max(0.01, min(100.0, sens))
 	deg_per_px = _screen_fov_h() / w
 	gain = deg_per_px / (_CS2_YAW_DEG_PER_COUNT * sens)
-	# Страховка от битого c_sens: слишком большой гейн -> колебания вокруг
-	# цели вместо доводки.
+ # Страховка от битого c_sens: слишком большой гейн -> колебания вокруг
+ # цели вместо доводки.
 	return max(0.01, min(12.0, gain))
 
 
@@ -432,9 +424,8 @@ def _human_aim_move(current, target, opts):
     проекцию цели к центру, поэтому доля остатка за кадр = экспонента.
     Возвращает Vector2 (следующая точка прицела в экранных координатах).
     """
-    # ВАЖНО: без этого объявления присваивание ниже делало имя локальным и
-    # первое же чтение падало с UnboundLocalError -> Aimbot_Update уходил в
-    # except, прицел не двигался вовсе.
+    # ВАЖНО: без этого объявления присваивание ниже делало имя локальным и первое же чтение падало с
+    # UnboundLocalError -> Aimbot_Update уходил в except, прицел не двигался вовсе.
     global _aimbot_prev_target
     overshoot_chance = float(opts.get("AimbotOvershootChance", _AIM_OVERSHOOT_DEFAULT))
     tremor = float(opts.get("AimbotTremor", _AIM_TREMOR_DEFAULT))

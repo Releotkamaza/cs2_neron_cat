@@ -1,27 +1,14 @@
 # -*- coding: utf-8 -*-
 """Проверка, что дамп оффсетов соответствует запущенной CS2.
 
-Зачем: оффсеты меняются от сборки к сборке. Проверено по краш-дампам CS2
-( animationsystem.dll +0x390B8x падал 07.10, 13.10, 18.10, 11.11 ):
-  m_bIsScoped      7840 -> 7888
-  m_bOldIsScoped   7900 -> 7952
-  buttons.jump  35873760 -> 35806736
-Если CS2 обновилась, а дамп старый, запись в память попадёт в ЧУЖИЕ поля -
-это порча игровых структур и краш клиента.
+Оффсеты едут от сборки к сборке (m_bIsScoped 7840->7888, buttons.jump
+35873760->35806736). Запись по старому дампу попадает в чужие поля и
+роняет клиент, поэтому все ПИШУЩИЕ фичи (fovchanger, antiflash, bhop,
+glow, nosmoke) перед записью зовут guard()/builds_match().
 
-ЧТО СРАВНИВАЕМ:
-  * output/info.json:build_number (= 14197) и значение по RVA
-    engine2.dll!dwBuildNumber из output/offsets.json, прочитанное в
-    работающей игре. Это ОДНО И ТО ЖЕ число (проверено на живой CS2:
-    в дампе 14197 -> в игре по этому RVA тоже 14197).
-    ВАЖНО: RVA поля (7023896) - это АДРЕС, его нельзя сравнивать со
-    значением: так проверка всегда давала "не совпадает" и выключала все
-    пишущие фичи (bhop/fovchanger/antiflash/glow/nosmoke).
-  * раскладка: dwLocalPlayerPawn / dwEntityList / m_iTeamNum дают разумные
-    значения - значит базовые оффсеты те же.
-
-Все ПИШУЩИЕ фичи (fovchanger, antiflash, bhop, glow, nosmoke) обязаны
-проверить сборку перед первой записью и отключиться при несовпадении.
+Сравниваем output/info.json:build_number со значением по RVA
+engine2.dll!dwBuildNumber из живой игры, плюс правдоподобность раскладки.
+RVA поля - это АДРЕС, сравнивать его со значением нельзя (был такой баг).
 """
 from __future__ import annotations
 
@@ -35,58 +22,52 @@ _OFFSETS_FILE = os.path.join(_BASE, "..", "output", "offsets.json")
 
 _cache = {}
 
-# Повторная проверка после НЕГАТИВНОГО результата. guard() вызывается на
-# старте воркера, когда игра может быть ещё в меню/грузит карту: тогда
-# dwEntityList == 0 и layout_sane() возвращает False, хотя оффсеты целы.
-# Старый код кэшировал False НАВСЕГДА - писающие фичи (fovchanger и др.)
-# молчали до перезапуска чита. Положительный результат кэшируем на процесс,
-# отрицательный - перепроверяем раз в _GUARD_RETRY_SEC.
+# Отрицательный результат перепроверяем раз в _GUARD_RETRY_SEC: guard() вызывается на старте
+# воркера, когда игра может быть ещё в меню/загрузке (dwEntityList == 0), и вечный кэш…
 _GUARD_RETRY_SEC = 2.0
 _guard_fail_ts = {}
 
-# ВАЖНО: положительный кэш привязан к PID игры. После рестарта CS2 (новый
-# PID, возможно новая сборка) старый True недействителен: оффсеты могли
-# устареть, а записи по ним бьют в чужие поля. Раньше True жил до конца
-# процесса чита - FOV/anti-flash молчали или портили память после
-# перезапуска игры/обновления.
+
+def _load_json_file(path):
+    """JSON по пути с кэшем по mtime: обновление дампа подхватывается без
+    перезапуска, а отсутствие/битый файл не цементируется навсегда."""
+    try:
+        mtime = os.path.getmtime(path)
+    except OSError:
+        _cache.pop(("json", path), None)
+        return None
+    cached = _cache.get(("json", path))
+    if cached is not None and cached[0] == mtime:
+        return cached[1]
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except Exception:
+        data = None
+    _cache[("json", path)] = (mtime, data)
+    return data
 
 
 def dump_build_number():
     """build_number клиента из output/info.json (только для лога)."""
-    if "dump" in _cache:
-        return _cache["dump"]
-    val = None
+    data = _load_json_file(_INFO_FILE)
+    if not isinstance(data, dict):
+        return None
     try:
-        with open(_INFO_FILE, "r", encoding="utf-8") as f:
-            val = int(json.load(f).get("build_number", 0)) or None
+        return int(data.get("build_number", 0)) or None
     except Exception:
-        val = None
-    _cache["dump"] = val
-    return val
+        return None
 
 
 def build_offset():
     """RVA dwBuildNumber в engine2.dll (из output/offsets.json)."""
-    if "off" in _cache:
-        return _cache["off"]
-    off = 0
+    data = _load_json_file(_OFFSETS_FILE)
+    if not isinstance(data, dict):
+        return 0
     try:
-        with open(_OFFSETS_FILE, "r", encoding="utf-8") as f:
-            off = int(json.load(f)["engine2.dll"]["dwBuildNumber"]) or 0
+        return int(data["engine2.dll"]["dwBuildNumber"]) or 0
     except Exception:
-        off = 0
-    _cache["off"] = off
-    return off
-
-
-def dump_engine_build():
-    """Номер сборки ИЗ ДАМПА (output/info.json:build_number).
-
-    Именно это число лежит по RVA engine2.dll!dwBuildNumber в работающей
-    игре (проверено на живой CS2: в дампе 14197 -> в игре по этому RVA
-    тоже 14197). НЕ путать с RVA самого поля (7023896) - это адрес, а не
-    значение."""
-    return dump_build_number()
+        return 0
 
 
 def game_engine_build(proc, engine2_base):

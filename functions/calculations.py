@@ -18,22 +18,27 @@ def distance_vec2(v: Vector2, other: Vector2) -> float:
     return math.sqrt(dx * dx + dy * dy)
 
 
-# Радиус сферического купола дыма в юнитах CS2. Та же величина, что
-# SMOKE_RADIUS в features/nosmoke.py (там она нужна для маркера на
-# оверлее); здесь - для проверки перекрытия линии видимости.
-SMOKE_RADIUS = 128.0
+# Зона купола дыма в юнитах CS2 (эллипсоид, а не шар).
+SMOKE_RADIUS = 187.0
+SMOKE_HEIGHT = 145.0
 
 
-def smoke_blocks_segment(eye, target, smokes, radius=SMOKE_RADIUS, now=None) -> bool:
-    """True, если отрезок eye->target упирается в сферу любого смока.
+def smoke_blocks_segment(eye, target, smokes, radius=SMOKE_RADIUS, now=None,
+                         height=SMOKE_HEIGHT) -> bool:
+    """True, если отрезок eye->target пересекает зону любого смока.
 
-    smokes - список позиций вида [x, y, z, t_end, det_time] (хвост не
-    обязателен). Если передан now: позиции с det_time > now (смок ещё
-    летит - купола дыма в мире нет) и с t_end < now (купол уже рассеялся)
-    пропускаются - иначе остывший/мёртвый смок продолжал бы ложно
-    перекрывать обзор.
-    Геометрия: расстояние от центра сферы до ОТРЕЗКА (а не до прямой) -
-    иначе смок за спиной или за целью давал бы ложное перекрытие.
+    smokes - список вида [x, y, z, marker_t_end, det_time] или расширенный
+    [x, y, z, marker_t_end, det_time, vis_end] (см. features/nosmoke.py).
+    Если передан now: смок, который ещё летит (det_time > now), и смок,
+    который уже рассеялся (vis_end/det_time < now), пропускаются - иначе
+    несформированный/мёртвый купол ложно перекрывал бы обзор.
+
+    Геометрия: купол - ВЫТЯНУТЫЙ ПО ГОРИЗОНТАЛИ эллипсоид (радиус radius
+    по x/y, полувысота height по z), центр - точка детонации. Расстояние
+    берётся до отрезка (не до прямой) и считается в нормированных
+    координатах: ось z сжимается в radius/height раз, после чего проверяется
+    обычная сфера радиуса radius. Это даёт горизонтальную полуось 187 и
+    вертикальную 145 юнитов (раньше был шар 128 - только центр купола).
     Чистая функция без чтений памяти: её зовут и ESP-сканер (в отдельном
     потоке), и аимбот (в кадре рендера)."""
     if not smokes or eye is None or target is None:
@@ -49,33 +54,49 @@ def smoke_blocks_segment(eye, target, smokes, radius=SMOKE_RADIUS, now=None) -> 
     seg_len2 = dx * dx + dy * dy + dz * dz
     if not math.isfinite(seg_len2) or seg_len2 <= 1e-6:
         return False
-    r2 = float(radius) * float(radius)
+    r = float(radius)
+    r2 = r * r
+    try:
+        z_scale = r / float(height) if height else 1.0
+    except Exception:
+        z_scale = 1.0
     for s in smokes:
         try:
             cx = float(s[0]); cy = float(s[1]); cz = float(s[2])
         except Exception:
             continue
-        if now is not None and len(s) >= 5:
+        if now is not None:
             try:
-                if float(s[4]) > float(now):
+                if len(s) >= 6:
+                    # [.., marker_t_end, det_time, vis_end]: блокирует от
+                    # детонации до полного рассеивания (визуальный купол).
+                    start_t, end_t = float(s[4]), float(s[5])
+                elif len(s) >= 5:
+                    start_t, end_t = float(s[4]), float(s[3])
+                else:
+                    start_t = end_t = None
+                if start_t is not None and start_t > float(now):
                     continue
-                if float(s[3]) < float(now):
+                if end_t is not None and end_t < float(now):
                     continue
             except Exception:
                 pass
-        # Параметр ближайшей к центру точки отрезка (кламп в [0, 1]).
-        t = -(((ex - cx) * dx) + ((ey - cy) * dy) + ((ez - cz) * dz)) / seg_len2
-        if t < 0.0:
+        # Нормированные координаты эллипсоида: z-ось сжата в radius/height.
+        ax, ay, az = ex - cx, ey - cy, (ez - cz) * z_scale
+        bx, by, bz = dx, dy, dz * z_scale
+        blen2 = bx * bx + by * by + bz * bz
+        if blen2 <= 1e-9:
             t = 0.0
-        elif t > 1.0:
-            t = 1.0
-        px = ex + dx * t
-        py = ey + dy * t
-        pz = ez + dz * t
-        qx = px - cx
-        qy = py - cy
-        qz = pz - cz
-        if qx * qx + qy * qy + qz * qz <= r2:
+        else:
+            t = -(ax * bx + ay * by + az * bz) / blen2
+            if t < 0.0:
+                t = 0.0
+            elif t > 1.0:
+                t = 1.0
+        px = ax + bx * t
+        py = ay + by * t
+        pz = az + bz * t
+        if px * px + py * py + pz * pz <= r2:
             return True
     return False
 
@@ -88,6 +109,47 @@ def _isfinite_matrix(mat):
         return True
     except Exception:
         return False
+
+
+def make_projector(view_matrix, screen_width=None, screen_height=None):
+    """Быстрый проектор на кадр: proj(x, y, z) -> (px, py) или None.
+
+    Матрица и её конечность проверяются ОДИН раз на кадр (а не на каждую
+    точку, как в world_to_screen), результат - кортеж без создания Vector2.
+    Формулы и отсечки 1:1 с world_to_screen (w < 0.01, NaN/inf -> None).
+    """
+    try:
+        if not view_matrix or not getattr(view_matrix, "matrix", None):
+            return None
+        mat = view_matrix.matrix
+        m0, m1, m3 = mat[0], mat[1], mat[3]
+        m00 = float(m0[0]); m01 = float(m0[1]); m02 = float(m0[2]); m03 = float(m0[3])
+        m10 = float(m1[0]); m11 = float(m1[1]); m12 = float(m1[2]); m13 = float(m1[3])
+        m30 = float(m3[0]); m31 = float(m3[1]); m32 = float(m3[2]); m33 = float(m3[3])
+        if not _isfinite_matrix(mat):
+            return None
+    except Exception:
+        return None
+    sw = float(SCREEN_WIDTH if screen_width is None else screen_width)
+    sh = float(SCREEN_HEIGHT if screen_height is None else screen_height)
+    half_w = sw * 0.5
+    half_h = sh * 0.5
+    INF = float("inf")
+
+    def _project(x, y, z):
+        # -INF < v < INF ложно для NaN и ±inf (и быстрее math.isfinite).
+        if not (-INF < x < INF and -INF < y < INF and -INF < z < INF):
+            return None
+        w = m30 * x + m31 * y + m32 * z + m33
+        if not (0.01 <= w < INF):
+            return None
+        invw = 1.0 / w
+        sx = (m00 * x + m01 * y + m02 * z + m03) * invw
+        sy = (m10 * x + m11 * y + m12 * z + m13) * invw
+        return (half_w + 0.5 * sx * sw + 0.5,
+                half_h - 0.5 * sy * sh + 0.5)
+
+    return _project
 
 def world_to_screen(view_matrix: Matrix, position: Vector3):
     """Мировые координаты -> экран. Возвращает None, если точка за камерой

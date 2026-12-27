@@ -2,27 +2,14 @@ import os
 import sys
 
 
-# --- Runtime-логи: ТОЛЬКО вне дерева проекта ------------------------------
-# Главный выключатель файловых логов - FILE_LOGS ниже. При False не
-# создаётся ни один .log, и NERON_LOG_DIR игнорируется.
+# Файловые логи: False - ни один .log не создаётся, NERON_LOG_DIR игнорируется.
+# Для диагностики: True + NERON_LOG_DIR (существующий каталог вне проекта).
 LOG_DIR = None
-
-# Файловые логи. False - ни один .log не создаётся: log_path() всегда
-# возвращает None, а локальные "запасные" пути рядом с проектом
-# (esp_lag, trig_vis, aim_dbg, fov_reload) проверяют этот же флаг.
-# Консольный вывод (print/logutil) не затрагивается. Чтобы снова включить
-# диагностику: FILE_LOGS = True и (по желанию) NERON_LOG_DIR - каталог
-# логов вне дерева проекта.
 FILE_LOGS = False
 
 
 def _resolve_log_dir():
-    """Каталог runtime-логов (вне дерева проекта).
-
-    Работает только при FILE_LOGS = True и заданной NERON_LOG_DIR
-    (каталог должен существовать). Иначе логов нет вообще: ничего не
-    создаётся, ничего не пишется.
-    """
+    """Каталог runtime-логов; None - логов нет."""
     global LOG_DIR
     env = os.environ.get("NERON_LOG_DIR")
     if env:
@@ -51,19 +38,16 @@ def log_path(name):
 _resolve_log_dir()
 
 
-# Оригинальные потоки вывода (до перенаправления). Нужны для приветственной
-# надписи: её пользователь должен видеть В КОНСОЛИ, а всё остальное -
-# только в runtime-лог (или никуда, если логов нет).
+# Оригинальные потоки: приветствие печатается в консоль, всё остальное - в лог.
 ORIG_STDOUT = sys.stdout
 ORIG_STDERR = sys.stderr
 
 
 def print_console(text):
-    """Вывести текст прямо в исходную консоль (мимо перенаправления).
+    """Вывести прямо в исходную консоль (мимо перенаправления).
 
-    Консоль может быть в cp1251 - тогда пишем как есть (кириллица
-    проходит), а при UnicodeEncodeError (эмодзи и т.п.) заменяем
-    несовместимые символы на '?', чтобы надпись выводилась всегда."""
+    В cp1251-консоли несовместимые символы заменяются на '?', чтобы
+    приветствие выводилось всегда."""
     try:
         if ORIG_STDOUT is None:
             return
@@ -77,31 +61,25 @@ def print_console(text):
 
 
 def _ensure_stdout():
-    """Вывод программы - ТОЛЬКО в runtime-лог (вне дерева проекта).
+    """Консоль есть - НЕ ТРОГАЕМ. Иначе traceback фатальной ошибки уходит в
+    никуда: именно так выглядело "main не запускается, в консоли пусто" -
+    ошибка загрузки оффсетов печаталась в devnull.
 
-    Требование релиза: в консоли видно только приветственную надпись и
-    ссылку (печатаются напрямую в ORIG_STDOUT), весь остальной вывод -
-    в лог. Если каталога логов нет (релизная копия) - вывод уходит в
-    devnull: логов не создаётся, но print() не роняет процесс.
+    Консоли нет (pythonw.exe) - подменяем отсутствующие потоки на лог-файл
+    либо devnull, чтобы print() не падал на None.
 
-    Вызывается в globals, т.к. модуль импортируется ВСЕМИ процессами
-    (включая multiprocessing-воркеры) - иначе воркер падал бы на первом
-    print()."""
+    Вызывается при импорте: globals импортируют все multiprocessing-воркеры."""
     try:
+        if sys.stdout is not None and sys.stderr is not None:
+            return
         _p = log_path("neron_cat.log")
         if _p:
             _f = open(_p, "a", encoding="utf-8", buffering=1)
         else:
             _f = open(os.devnull, "w", encoding="utf-8")
-        if sys.stdout is None or sys.stderr is None:
-            if sys.stdout is None:
-                sys.stdout = _f
-            if sys.stderr is None:
-                sys.stderr = _f
-        else:
-            # Консоль есть (запуск без сокрытия) - весь print() уводим в лог,
-            # в консоли остаётся только надпись (через print_console).
+        if sys.stdout is None:
             sys.stdout = _f
+        if sys.stderr is None:
             sys.stderr = _f
     except Exception:
         pass
@@ -124,13 +102,8 @@ GAME_OFFSETS = offsets.get_offsets()
 # из другой директории больше не уводит settings.json в сторону
 SAVE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "settings.json")
 
-# ==================== Дефолтные настройки ====================
-# Иерархия цветов рендера (features/esp/core.py):
-#   Box:     EnableBoxCustomColor -> Box_color; иначе team (visible-white);
-#   Tracer:  EnableTracerCustomColor -> Tracer_color; иначе team;
-#   HP Bar:  ESP_HealthSyncBar -> по HP; иначе EnableHPBarCustomColor ->
-#            HPBar_color; иначе team;
-#   Skeleton: ESP_HealthSyncSkeleton -> по HP; иначе team.
+# --- Дефолтные настройки ---
+# Цвета: кастомный цвет фичи, если включён; иначе команда/HP (esp/core.py).
 CHEAT_SETTINGS = {
     "EnableAntiFlashbang": False,
     "EnableAutoAccept": False,
@@ -148,9 +121,8 @@ CHEAT_SETTINGS = {
     "AimPosition": "Head",
     "AimbotKey": 6,
 
-    # Хуманизация аима (всегда активна; скорость - AimbotSmoothing).
-    # Автострельбы в аиме НЕТ: стрельба вынесена в отдельную вкладку
-    # Triggerbot, ключи AimbotAutoFire* удалены.
+    # Хуманизация аима (всегда активна; скорость - AimbotSmoothing). Автострельбы в аиме НЕТ: стрельба
+    # вынесена в отдельную вкладку Triggerbot, ключи AimbotAutoFire* удалены.
     "AimbotOvershootChance": 0.15,
     "AimbotTremor": 0.06,
     "AimbotWind": 0.35,
@@ -159,47 +131,23 @@ CHEAT_SETTINGS = {
     "RecoilControlSmoothing": 1.0,
     "RecoilSensitivity": 1.0,
 
-    # Triggerbot: мультипозиционный режим. Сам TriggerbotMode воркер не
-    # читает - он работает по производным bool-ключам, которые пишут GUI
-    # и main/config_manager: EnableTriggerbot, TriggerbotWallbang,
-    # TriggerbotMixed.
-    #   "Выкл"         - триггер выключен;
-    #   "SadraKhorami" - классика: цель = сущность под перекрестьем
-    #                    (m_iIDEntIndex);
-    #   "Releotkamaza" - автоволл: скан врагов по углам + луч в голову;
-    #   "Mixed"        - оба пути сразу: классика в приоритете, скан по
-    #                    углам берётся, если классика цели не дала
-    #                    (2026-10-19).
+    # TriggerbotMode - только для GUI/конфига; воркер читает производные bool-ключи ниже: "Выкл" |
+    # "SadraKhorami" (под прицелом) | "Releotkamaza" (автоволл) | "Mixed" (оба).
     "TriggerbotMode": "SadraKhorami",
     "EnableTriggerbot": True,
     "TriggerbotSpeedThreshold": 5.0,
     "TriggerbotRequireGround": True,
     "TriggerbotWallbang": False,
     "TriggerbotMixed": False,
-    # Тиммейт-проверки триггера - ДВЕ независимые галочки (2026-10-19):
-    #   EnableTriggerbotTeamCheck          - "не стрелять по тиммейтам":
-    #         отсев цели и кандидатов автоволл-скана по команде;
-    #   EnableTriggerbotCrosshairTeamCheck - "не стрелять, если в прицеле
-    #         тиммейт": когда цель выбрана сканом по углам, сверить
-    #         m_iIDEntIndex (в классике цель и так из-под перекрестья).
-    #         Имеет смысл только при включённой первой галочке - в GUI
-    #         гаснет и сбрасывается вместе с ней.
+    # Две независимые тим-проверки: отсев тиммейтов в цели/скане и
+    # отдельно "в прицеле тиммейт" (вторая гаснет вместе с первой).
     "EnableTriggerbotTeamCheck": True,
     "EnableTriggerbotCrosshairTeamCheck": True,
-    # Проверка видимости для триггербота (учитывает дым).
-    # По умолчанию выкл — чтобы не ломать стрельбу до первой настройки.
+    # Проверка видимости (учитывает дым); по умолчанию выкл.
     "EnableTriggerbotVisibilityCheck": False,
 
-    # Triggerbot: задержка (реакция) перед выстрелом. Читает
-    # features/triggerbot.py -> resolve_trigger_delay() (в том же файле).
-    # TriggerbotDelayMode:
-    #   "static"   - фиксированная TriggerbotDelayStatic, мс (ползунок 0..500);
-    #   "range"    - случайная в [TriggerbotDelayMin, TriggerbotDelayMax], мс;
-    #   "distance" - по таблице TriggerbotDelayTable: строка
-    #                [дист_от, дист_до, задержка_от_мс, задержка_до_мс];
-    #                задержка выбирается случайно внутри строки. Дефолт
-    #                повторяет прежнюю жёсткую кривую gameinput
-    #                (TRIGGER_DELAY_STEPS), поведение триггера не меняется.
+    # Задержка перед выстрелом (features/triggerbot.py::resolve_trigger_delay): "static"
+    # (TriggerbotDelayStatic) | "range" (Min..Max) | "distance" (таблица [от, до, задержка_от…
     "TriggerbotDelayMode": "distance",   # "static" | "range" | "distance"
     "TriggerbotDelayStatic": 50.0,       # мс, 0..500
     "TriggerbotDelayMin": 10.0,          # мс, 0..500
@@ -215,7 +163,7 @@ CHEAT_SETTINGS = {
     # Минимальный интервал между выстрелами (мс), ползунок 0..5000.
     "TriggerbotShotDelayMs": 400.0,
 
-    # Glow (обводка персонажей, так называемый glow)
+    # Обводка игроков (glow): запись в CGlowProperty павнов
     "EnableGlow": False,
     "ToggleKey_EnableGlow": 0,
     "GlowMode": "Team",  # "Team" | "Health" | "Custom" | "Player"
@@ -223,6 +171,11 @@ CHEAT_SETTINGS = {
     "GlowShowAllies": True,
     "GlowEnemyColor": "#FF5555",
     "GlowAllyColor": "#55AAFF",
+    # Обводка оружия: активное оружие игроков в радиусе N юнитов
+    # от локального игрока (владелец в радиусе -> его оружие светится).
+    "EnableGlowWeapons": False,
+    "ToggleKey_EnableGlowWeapons": 0,
+    "GlowWeaponDistance": 500.0,
 
     "EnableESP": True,
     "EnableESPTeamCheck": False,
@@ -234,6 +187,23 @@ CHEAT_SETTINGS = {
     "EnableESPHealthBarRendering": True,
     "EnableESPHealthText": False,
     "EnableESPDistanceText": False,
+    # ESP: броня/патроны (текст и полосы) и иконка носителя C4.
+    "EnableESPArmorText": False,
+    "EnableESPArmorBarRendering": False,
+    "EnableESPAmmoText": False,
+    "EnableESPAmmoBarRendering": False,
+    "EnableESPBombCarrier": False,
+    "EnableESPScoped": False,
+    "EnableESPBombGround": False,
+
+    # Редактор положения ESP (модальное окно из вкладки «ESP & Visuals»).
+    "ESP_Layout": "",
+    # Зазор между соседними элементами одной стороны, px (0..16).
+    "ESP_LayoutGap": 6,
+    # Расстояние от бокса (агента) до первого элемента стороны, px (0..32).
+    "ESP_LayoutOffset": 6,
+    # Масштаб текста и иконок элементов у бокса (0.7..1.6; 1.0 - прежний).
+    "ESP_LayoutSize": 1.0,
 
     "EnableESPBombTimer": False,
 
@@ -247,20 +217,18 @@ CHEAT_SETTINGS = {
     "Tracer_color": "#FFD24D",
     "EnableHPBarCustomColor": False,
     "HPBar_color": "#FF6A5A",
-    # Толщина трейсеров (слайдер в "Визуал и толщина")
+    # Толщина трейсеров (слайдер в "Визуал и толщина").
     "ESP_TracerThickness": 1.5,
-    # Компенсация отставания ESP вперёд по скорости (мс; слайдер там же).
-    # Аимка (пинг ~0): ~50 достаточно. Отстаёт бокс в матче - поднять до
-    # 100-150; "перелетает" впереди модели - снизить до 0-30.
+    # Компенсация отставания ESP вперёд по скорости (мс; слайдер там же). Аимка (пинг ~0): ~50
+    # достаточно.
     "ESP_ExtrapolateMs": 15,
 
     # Верхний предел fps оверлея (вкладка «Прочее»). 0 = авто: частота
     # монитора + 1. Читается в main.py перед set_fps.
     "ESP_MaxFps": 0,
 
-    # Панель диагностики оверлея (вкладка «Оверлей»): видимость, что
-    # показывать, позиция в % экрана (как у таймера бомбы/наблюдателей),
-    # масштаб и длина графика. Читается в features/esp/core.py.
+    # Панель диагностики оверлея (вкладка «Оверлей»): видимость, что показывать, позиция в % экрана
+    # (как у таймера бомбы/наблюдателей), масштаб и длина графика.
     "OverlayDiagVisible": False,
     "OverlayDiagShowFps": True,
     "OverlayDiagShowTimings": True,
@@ -269,9 +237,16 @@ CHEAT_SETTINGS = {
     "OverlayDiagPosY": 33,
     "OverlayDiagScale": 100,
     "OverlayDiagGraphSec": 8,
-    # Прозрачность панели и текста, % (100 = непрозрачно).
-    "OverlayDiagBgOpacity": 55,
-    "OverlayDiagTextOpacity": 100,
+    # Общие прозрачности накладываемых окон, % (100 = непрозрачно). Действуют на таймер бомбы,
+    # активные функции, зрителей и диагностику.
+    "OverlayBgOpacity": 92,
+    "OverlayTextOpacity": 100,
+    # Режим предпоказа оверлея: пока активно окно настроек, панели рисуются на демо-данных
+    # (features/esp/core.py::render_preview).
+    "EnableOverlayPreview": True,
+    # Автофокус окна CS2 при старте матча (переход game phase в START_GAME,
+    # см. features/game_state.py и main.py).
+    "EnableAutoFocusCS": False,
 
     "FOV_color": "#FFFFFF",            # GUI-ONLY: цвет круга аим FOV (вкладка «Цвета» -> «Круг аим FOV»)
 
@@ -284,9 +259,7 @@ CHEAT_SETTINGS = {
 
     # Кастомный прицел (features/customcrosshair.py, вкладка "Прицел")
     "EnableCustomCrosshair": False,
-    # Мультипозиционный ноускоп-прицел: "Выкл" | "Кастомный" | "Точка".
-    # Заменяет пару bool-галочек. EnableNoScopeDot/EnableNoScopeDotSeparate
-    # остаются производными (синхронизирует GUI) ради старых конфигов.
+    # Мультипозиционный ноускоп-прицел: "Выкл" | "Кастомный" | "Точка". Заменяет пару bool-галочек.
     "NoScopeCrosshairMode": "Выкл",
     "EnableNoScopeDotSeparate": False,  # производный: mode in ("Кастомный", "Точка")
     "Crosshair_Style": "Обычный",       # "Обычный" | "T-образный"
@@ -312,22 +285,22 @@ CHEAT_SETTINGS = {
     "BhopPressSpreadMs": 2.0,
 
     "EnableShowSpectators": True,
+    # Панель активного голосования (features/votes.py): агрегированные счётчики по вариантам, в т.ч.
+    # для голосования чужой команды. Кто именно голосовал - сервер не транслирует клиенту.
+    "EnableVotePanel": True,
+    "VotePosX": 98,
+    "VotePosY": 70,
     "EnableNoSmoke": False,
 
-    # Радар (features/radar.py). Позиции - в % от краёв монитора
-    # (0 = левый верх, 100 = правый низ). Дефолт 85/15 - справа сверху:
-    # радар не пересекается с active_list (ActiveListPosX=2) и списком
-    # наблюдателей. GUI-ползунки используют те же значения.
+    # Радар (features/radar.py). Позиции - в % от краёв монитора (0 = левый верх, 100 = правый низ).
     "EnableRadar": True,
     "RadarSyncCS2": True,
     "RadarMode": "fullmap",
     "RadarPosX": 85,
     "RadarPosY": 15,
     "RadarSize": 240,
-    # Поворот карты за игроком: по умолчанию ВЫКЛ - иначе при повороте
-    # камеры "едет" вся карта и все точки (жалоба пользователя). В этом
-    # режиме карта север-вверх, центр - на игроке, стрелки взглядов
-    # показывают настоящее направление.
+    # Поворот карты за игроком: по умолчанию ВЫКЛ - иначе при повороте камеры "едет" вся карта и все
+    # точки (жалоба пользователя).
     "RadarRotate": False,
     # Центрировать радар на игроке: True - обзорный вид вокруг игрока (как
     # сейчас), False - вся карта целиком (игрок и точки на ней).
@@ -338,19 +311,42 @@ CHEAT_SETTINGS = {
     "RadarFlipY": False,
     "RadarRotateSync": True,
     "RadarZoom": 1.0,
-    # Тиммейты на радаре: по умолчанию белые (их видно сразу). True - красить
-    # их индивидуальным цветом из игры (палитра 5 цветов, m_iCompTeammateColor),
-    # как на миникарте CS2. Враги всегда красятся своим цветом из игры.
+    "RadarBgOpacity": 92,             # %: прозрачность фона радара
+    # Тиммейты на радаре: по умолчанию белые (их видно сразу). True - красить их индивидуальным цветом
+    # из игры (палитра 5 цветов, m_iCompTeammateColor), как на миникарте CS2.
     "RadarColorTeammates": False,
 
+    # Помощник гранат (features/grenade_helper.py): физика отскоков и детонации по типу гранаты; три
+    # режима показа - будущий бросок в руках, свои брошенные, чужие на сервере.
+    "EnableGrenadeHelper": False,
+    "GrenadeHelperShowPreview": True,
+    "GrenadeHelperShowOwn": True,
+    "GrenadeHelperShowOthers": True,
+    "GrenadeHelperShowBounces": True,
+    "GrenadeHelperShowLanding": True,
+    "GrenadeHelper_color": "#9D5CFF",         # цвет траектории своих (предпросмотр)
+    "GrenadeHelperMarkerColor": "#FFD166",    # цвет меток отскоков своих
+    "GrenadeHelperGrenadeColor": "#FFD166",   # цвет иконки своей гранаты (падение)
+    "GrenadeHelperOtherColor": "#FF5C5C",     # цвет траектории чужих
+    "GrenadeHelperOtherMarkerColor": "#FF9C9C",  # цвет меток отскоков чужих
+    "GrenadeHelperOtherGrenadeColor": "#FF9C9C",  # цвет иконки чужой гранаты (падение)
+    "GrenadeHelperThickness": 2.0,
+
     "EnableNoScopeOverlay": False,
-    "NoScopeActive": False,            # служебный флаг fovchanger, не настройка
+    # служебный флаг fovchanger, не настройка 1-й уровень зума снайперки при снятой чёрноте…
+    "NoScopeActive": False,
+    # (FovChangeSize или дефолт игры) и без круга-границы. Работает только
+    # вместе со снятием чёрноты; 2-й зум - штатно (узкий FOV + круг).
+    "NoScopeWideFirstZoom": False,
+    "NoScopeWideZoom": False,          # служебный флаг fovchanger, не настройка
     "EnableNoScopeCustomColor": False, # свой цвет креста+круга скопа (вкл -> чёрный)
     "NoScope_color": "#000000",        # общий цвет креста и круга-границы скопа
-    "NoScopeThickness": 1.0,           # общая толщина линий креста и круга (1.0-5.0)
+    "NoScopeThickness": 1.0,  # общая толщина линий креста и круга (1.0-5.0).
 
     "ESP_HealthSyncSkeleton": True,
     "ESP_HealthSyncBar": True,
+    "ESP_ArmorSyncBar": True,          # полоса брони: градиент по броне
+    "ESP_AmmoSyncBar": True,           # полоса патронов: градиент по боезапасу
     "ESP_SkeletonThicknessScale": 1.0,
     "ESP_BoxThicknessScale": 1.0,
     "ESP_HealthBarThicknessScale": 1.0,
@@ -360,13 +356,8 @@ CHEAT_SETTINGS = {
     # во вкладке "Цвета"; работает при включённой проверке видимости.
     "ESP_InvisibleBoneColor": "#6E7681",
 
-    # Хоткеи чита (VK-коды, 0 = не назначен):
-    #   Hotkey_OpenMenu    - открыть/показать окно настроек ("NERON").
-    #                        Окно скрыто из панели задач (WS_EX_TOOLWINDOW),
-    #                        поэтому открыть его можно только хоткеем.
-    #   Hotkey_CloseCheat  - закрыть чита (восстановление FOV/вспышки/glow,
-    #                        сохранение конфига, выход из всех процессов).
-    # По умолчанию - как раньше жёстко в коде: Insert и End.
+    # Хоткеи чита (VK-коды, 0 = не назначен); окно скрыто из панели задач,
+    # поэтому открыть его можно только хоткеем.
     "Hotkey_OpenMenu": 45,     # VK_INSERT
     "Hotkey_CloseCheat": 35,   # VK_END
 
@@ -389,17 +380,27 @@ CHEAT_SETTINGS = {
     "ListShow_NoScopeCrosshairMode": True,
     "ListShow_EnableESPBombTimer": True,
     "ListShow_EnableShowSpectators": True,
+    "ListShow_EnableVotePanel": True,
+    "ListShow_EnableGlow": True,
+    "ListShow_EnableGlowWeapons": True,
+    "ListShow_EnableRadar": True,
+    "ListShow_EnableGrenadeHelper": True,
 
-    # Позиции панелей оверлея (вкладка GUI «Прочее»), та же семантика, что у
-    # ActiveListPosX/Y: X/Y в % — окно ЦЕЛИКОМ (0 = левый/верхний край,
-    # 100 = правый/нижний). Дефолты повторяют прежние жёсткие позиции.
-    "BombTimerPosX": 2,           # было x=28 при 1920 (карточка 236)
-    "BombTimerPosY": 33,          # было y=(H-card_h)/3
-    "SpectatorPosX": 98,          # было x=W-block_w-24 (правый край)
-    "SpectatorPosY": 50,          # было по центру по вертикали
+    # Позиции панелей оверлея (вкладка GUI «Прочее»), семантика как у ActiveListPosX/Y: X в % от
+    # свободного места по ширине, Y - ВЕРХНИЙ край панели в % высоты экрана (0 = верх, 100 =…
+    "BombTimerPosX": 2,  # было x=28 при 1920 (карточка 236).
+    "BombTimerPosY": 33,  # было y=(H-card_h)/3.
+    "SpectatorPosX": 98,  # было x=W-block_w-24 (правый край).
+    "SpectatorPosY": 50,  # было по центру по вертикали.
+
+    # Пассивное отображение панелей оверлея: True - панель висит на экране постоянно (даже без
+    # события/данных), False - только по событию.
+    "BombTimerAlways": True,      # False: карточка скрыта, пока нет закладки/дефьюза
+    "SpectatorAlways": False,     # True: панель видна и при пустом списке
+    "VoteAlways": False,          # True: панель видна и без активного голосования
+    "ActiveListAlways": True,     # False: панель активных функций скрыта, пока ничего не активно
 }
 
-# Мост "аимбот контролирует отдачу" - читается rcs.py на каждом такте.
-# НЕ УДАЛЯТЬ, пока живёт текущий aimbot.py (он этот глобал ставит).
-# Уйдёт вместе с перезаписью аимбота.
+# Мост "аимбот контролирует отдачу" - читается rcs.py на каждом такте. НЕ УДАЛЯТЬ, пока живёт
+# текущий aimbot.py (он этот глобал ставит).
 RCS_CTRL_BY_AIMBOT = False

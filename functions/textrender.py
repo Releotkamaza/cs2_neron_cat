@@ -1,21 +1,19 @@
 import os
 import hashlib
 import tempfile
+import threading
+import time
 from functions import fontpaths
 from functions import logutil
 
 _CACHE = {}
+_FAIL_CACHE = {}
+_FAIL_RETRY_SEC = 5.0
 _TMPDIR = os.path.join(tempfile.gettempdir(), "neron_unicode_text")
 _CAPABLE = None
 _PRINTED = set()   # чтобы не спамить одинаковыми ошибками
 
-# ===========================================================================
 # Посимвольный подбор шрифта (font fallback).
-# Основной шрифт рисует что может; недостающие глифы добираются из
-# системных шрифтов Windows (они уже лицензированы пользователю его ОС,
-# мы ничего не бандлим) и из .ttf/.otf/.ttc, которые пользователь
-# сам положил в папку fonts/ (drag&drop-расширяемость).
-# ===========================================================================
 
 _WIN_FONTS_DIR = None
 
@@ -41,7 +39,6 @@ _SYSTEM_CANDIDATES = (
 
 _CHAIN = None
 _FONT_OBJ_CACHE = {}
-_HAS_GLYPH_CACHE = {}
 _PROBE_CH = "\uFFFE"  # гарантированный non-character: всегда .notdef
 
 def _err(tag, e):
@@ -169,21 +166,38 @@ def _font_has_glyph(f, ch):
     except Exception:
         return False
 
+_PICK_CACHE = {}     # (ch, size) -> font или None (посимвольный выбор шрифта)
+_ADV_CACHE = {}      # (id(font), ch) -> advance в px
+_METRICS_CACHE = {}  # id(font) -> (ascent, descent)
+
 def _pick_font(ch, size):
+    key = (ch, size)
+    if key in _PICK_CACHE:
+        return _PICK_CACHE[key]
+    found = None
     for p in _chain():
         try:
             f = _get_font(p, size)
         except Exception:
             continue
         if _font_has_glyph(f, ch):
-            return f
-    try:
-        return _get_font(_chain()[0], size)
-    except Exception:
-        return None
+            found = f
+            break
+    if found is None:
+        try:
+            found = _get_font(_chain()[0], size)
+        except Exception:
+            found = None
+    if len(_PICK_CACHE) > 4000:
+        _PICK_CACHE.clear()
+    _PICK_CACHE[key] = found
+    return found
 
 def _layout(text, size):
-    """Посимвольная раскладка: [(ch, font, advance)] + метрики и ширина."""
+    """Посимвольная раскладка: [(ch, font, advance)] + метрики и ширина.
+
+    Кэши по символу/метрикам обязательны: FreeTypeFont.getlength на каждый
+    вызов стоит ~50-100 мкс, а ESP зовёт text_width каждый кадр."""
     items = []
     asc = desc = 0
     width = 0.0
@@ -191,10 +205,23 @@ def _layout(text, size):
         f = _pick_font(ch, size)
         if f is None:
             return None, 0, 0, 0.0
-        a, d = f.getmetrics()
-        asc = max(asc, a)
-        desc = max(desc, d)
-        adv = f.getlength(ch)
+        fid = id(f)
+        m = _METRICS_CACHE.get(fid)
+        if m is None:
+            m = f.getmetrics()
+            _METRICS_CACHE[fid] = m
+        a, d = m
+        if a > asc:
+            asc = a
+        if d > desc:
+            desc = d
+        akey = (fid, ch)
+        adv = _ADV_CACHE.get(akey)
+        if adv is None:
+            adv = f.getlength(ch)
+            if len(_ADV_CACHE) > 8000:
+                _ADV_CACHE.clear()
+            _ADV_CACHE[akey] = adv
         items.append((ch, f, adv))
         width += adv
     return items, asc, desc, width
@@ -226,7 +253,16 @@ def _make_texture(pme, text, size):
                 x += adv
         os.makedirs(_TMPDIR, exist_ok=True)
         fname = os.path.join(_TMPDIR, hashlib.md5(f"{text}|{size}".encode("utf-8")).hexdigest() + ".png")
-        img.save(fname, "PNG")
+        tmp = "%s.%d.tmp" % (fname, threading.get_ident())
+        try:
+            img.save(tmp, "PNG")
+            os.replace(tmp, fname)
+        except Exception:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+            raise
         tex = pme.load_texture(fname)
         return (tex, -pad, -pad)
     except Exception as e:
@@ -235,25 +271,33 @@ def _make_texture(pme, text, size):
 
 _DRAW_VARIANT = None
 
+
+def _draw_variant_args(i, tex, x, y, color):
+    # 0 - реальная сигнатура pyMeow draw_texture(tex,x,y,tint,rotation,scale);
+    # остальные - совместимые варианты для других сборок/обёрток.
+    if i == 0:
+        return (tex, x, y, color, 0.0, 1.0)
+    if i == 1:
+        return (tex, x, y, 0.0, 1.0, color)
+    if i == 2:
+        return (tex, int(x), int(y), 0.0, 1.0, color)
+    if i == 3:
+        return (tex, x, y, 0.0, color, 1.0)
+    return (tex, x, y, color)
+
+
 def _draw(pme, tex, x, y, color):
     global _DRAW_VARIANT
     x = float(x); y = float(y)
-    variants = (
-        (tex, x, y, 0.0, 1.0, color),           # (tex, x, y, rotation, scale, tint)
-        (tex, int(x), int(y), 0.0, 1.0, color), # (tex, x:int, y:int, rotation, scale, tint)
-        (tex, x, y, color, 0.0, 1.0),           # (tex, x, y, tint, rotation, scale)
-        (tex, x, y, 0.0, color, 1.0),           # (tex, x, y, rotation, tint, scale)
-        (tex, x, y, color),                     # (tex, x, y, tint)
-    )
     if _DRAW_VARIANT is not None:
         try:
-            pme.draw_texture(*variants[_DRAW_VARIANT])
+            pme.draw_texture(*_draw_variant_args(_DRAW_VARIANT, tex, x, y, color))
             return True
         except Exception:
             _DRAW_VARIANT = None
-    for i, args in enumerate(variants):
+    for i in range(5):
         try:
-            pme.draw_texture(*args)
+            pme.draw_texture(*_draw_variant_args(i, tex, x, y, color))
             _DRAW_VARIANT = i
             return True
         except TypeError:
@@ -268,16 +312,62 @@ def _draw(pme, tex, x, y, color):
         pass
     return False
 
+_WIDTH_CACHE = {}
+
+
+def text_width(text, size):
+    """Ширина строки в px тем же шрифтом, что и draw_unicode.
+
+    Нужна панелям для расчёта рамки: прежняя оценка «8 px на символ»
+    занижала кириллицу (шрифт 15 px даёт ~8.5-9.5 px на символ), и
+    заглушка «Нет активных голосований» упиралась в правую рамку.
+    """
+    s = str(text or "")
+    if not s:
+        return 0.0
+    try:
+        size = max(6, int(round(float(size))))
+    except Exception:
+        size = 12
+    key = (s, size)
+    cached = _WIDTH_CACHE.get(key)
+    if cached is not None:
+        return cached
+    try:
+        items, _asc, _desc, width = _layout(s, size)
+        w = float(width) if items else len(s) * float(size) * 0.55
+    except Exception:
+        w = len(s) * float(size) * 0.55
+    if len(_WIDTH_CACHE) > 1000:
+        # Не clear(): обнуление всего кэша заставляло заново пересчитывать
+        # горячие строки (имена, HP, ammo) на каждом кадре.
+        for old_key in list(_WIDTH_CACHE.keys())[:500]:
+            _WIDTH_CACHE.pop(old_key, None)
+    _WIDTH_CACHE[key] = w
+    return w
+
+
 def draw_unicode(pme, text, x, y, size, color):
     """Рисует текст с любыми символами текстурой. True = успели, False = фолбэк."""
     if not _probe(pme):
         return False
-    key = (text, int(size))
+    try:
+        size = max(6, int(round(float(size))))
+    except Exception:
+        size = 12
+    key = (text, size)
     entry = _CACHE.get(key)
     if entry is None:
+        fail_ts = _FAIL_CACHE.get(key)
+        if fail_ts is not None and (time.monotonic() - fail_ts) < _FAIL_RETRY_SEC:
+            return False
         entry = _make_texture(pme, text, size)
         if entry is None:
+            if len(_FAIL_CACHE) > 200:
+                _FAIL_CACHE.clear()
+            _FAIL_CACHE[key] = time.monotonic()
             return False
+        _FAIL_CACHE.pop(key, None)
         if len(_CACHE) > 200:
             for old_key, old_entry in list(_CACHE.items())[:64]:
                 try:

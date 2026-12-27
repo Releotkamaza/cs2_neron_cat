@@ -18,22 +18,36 @@ def _log(level: int, msg: str):
     if _SPEC_LOG_LEVEL >= level:
         logutil.debug(msg)
 
-# Кэш цветов панели (создаётся один раз, а не каждый кадр).
-# Значения - СПИСКИ (контракт pme, см. features/esp/colors.py): fonts v2
-# принимает их как есть, без exception-налога старого isinstance-tuple пути.
-_PANEL_COLORS = None
+# Кэш цветов панели по (фон, текст): ползунки общие для всех панелей, значения меняются вручную,
+# поэтому кэш маленький и чистится при переполнении.
+_PANEL_CACHE = {}
 
-def _panel_colors(pme):
-    global _PANEL_COLORS
-    if _PANEL_COLORS is None:
-        _PANEL_COLORS = {
-            "border": pme.fade_color(pme.get_color("#965CFF"), 0.45),
-            "bg":     pme.fade_color(pme.get_color("#150B1A"), 0.92),
-            "accent": pme.fade_color(pme.get_color("#965CFF"), 0.85),
-            "title":  pme.get_color("#F5F2FC"),
-            "name":   pme.get_color("#E4DDF2"),
-        }
-    return _PANEL_COLORS
+def _panel_colors(pme, bg_opacity=92, text_opacity=100):
+    key = (int(bg_opacity), int(text_opacity))
+    cols = _PANEL_CACHE.get(key)
+    if cols is not None:
+        return cols
+    try:
+        bg_a = max(0.0, min(1.0, float(bg_opacity) / 100.0))
+        txt_a = max(0.0, min(1.0, float(text_opacity) / 100.0))
+    except Exception:
+        # Битое значение непрозрачности -> фон непрозрачный: панель с
+        # случайной прозрачностью поверх игры читалась бы хуже, чем чёрная.
+        bg_a, txt_a = 1.0, 1.0
+    cols = {
+        # bg_a - ИТОГОВАЯ непрозрачность фона: 100% = непрозрачный.
+        "border": pme.fade_color(pme.get_color("#965CFF"),
+                                 min(1.0, 0.45 + 0.55 * bg_a)),
+        "bg":     pme.fade_color(pme.get_color("#150B1A"), bg_a),
+        "accent": pme.fade_color(pme.get_color("#965CFF"),
+                                 min(1.0, 0.85 * bg_a + 0.15)),
+        "title":  pme.fade_color(pme.get_color("#F5F2FC"), txt_a),
+        "name":   pme.fade_color(pme.get_color("#E4DDF2"), txt_a),
+    }
+    if len(_PANEL_CACHE) > 32:
+        _PANEL_CACHE.clear()
+    _PANEL_CACHE[key] = cols
+    return cols
 
 OBS_MODE_NONE      = 0
 OBS_MODE_DEATHCAM  = 1
@@ -59,14 +73,13 @@ MASK64   = 0xFFFFFFFFFFFFFFFF
 USER_LOW  = 0x0000000000100000
 USER_HIGH = 0x00007FFFFFFFFFFF
 
-# ==================== Структурные константы entity-листа ====================
-# Те же значения, что во всей кодовой базе (esp/core, nosmoke, aimbot,
-# triggerbot, bhop); в дампах их нет по определению. Были инлайном -
-# выровнены на канон проекта (именованные в шапках).
+# --- Структурные константы entity-листа ---
+# Те же значения, что во всей кодовой базе (esp/core, nosmoke, aimbot, triggerbot, bhop); в дампах
+# их нет по определению.
 ENT_BUCKET_STEP = 0x8      # шаг бакетов entity list
 ENT_IDENTITY = 0x10        # смещение CEntityIdentity в слоте
 ENT_STRIDE = 112           # канонический stride слота
-LIFESTATE_ALIVE = 256
+LIFESTATE_ALIVE = 0   # младший байт m_lifeState (поле 1 байт, 852); жив = 0
 HANDLE_SER_MASK = 0x7FFF   # серийно-индексные биты handle
 HANDLE_IDX_MASK = 0x1FF    # индекс внутри бакета
 
@@ -155,7 +168,7 @@ def handle_to_ent_adaptive(h, entlist_ptr, handle):
     return 0, 0
 
 def is_dead(h, pawn, off):
-    """Мёртв ли игрок. Живой игрок в этой кодовой базе имеет m_lifeState == 256."""
+    """Мёртв ли игрок. m_lifeState - один байт, жив = 0 (не 4-байтовый int)."""
     if not pawn:
         return False
     hp_off = getattr(off, "m_iHealth", 0)
@@ -165,8 +178,9 @@ def is_dead(h, pawn, off):
             return True
     life_off = getattr(off, "m_lifeState", 0)
     if life_off:
-        life = rd_int(h, pawn + life_off)
-        if life != LIFESTATE_ALIVE:
+        raw = rd_bytes(h, pawn + life_off, 1)
+        # как и раньше: если байт не прочитался - считаем мёртвым.
+        if not raw or raw[0] != LIFESTATE_ALIVE:
             return True
     return False
 
@@ -200,8 +214,8 @@ def SpectatorThreadFunction(Options, Offsets, Runtime):
             hproc = connector.ensure_process()
             client = connector.ensure_module("client.dll")
 
-            # Раз в проход (0.5 с): EnableShowSpectators и SpectatorAllowFixed -
-            # живые настройки, применяются без рестарта воркера.
+            # Раз в проход (0.5 с): EnableShowSpectators и SpectatorAllowFixed - живые настройки, применяются
+            # без рестарта воркера.
             try:
                 if not bool(Options.get("EnableShowSpectators", False)):
                     Runtime.spectators = []
@@ -347,12 +361,16 @@ def SpectatorThreadFunction(Options, Offsets, Runtime):
             time.sleep(0.5)
 
 def panel_pos(sw, sh, block_w, block_h, pos_x_pct, pos_y_pct, default_x, default_y):
-    """Позиция панели оверлея. pos_x_pct/pos_y_pct - X/Y в % от свободного
-    места: 0 = левый/верхний край, 100 = правый/нижний (панель ЦЕЛИКОМ
-    внутри экрана) - та же семантика, что у панели "Активные функции"
-    (ActiveListPosX/Y, v8.4.6). None/недоступное значение -> легаси-позиция
+    """Позиция панели оверлея. X - в % от свободного места по ширине,
+    Y - в % ОТ ВЕРХНЕГО КРАЯ экрана: 0 = верх, 100 = низ (с зажимом, чтобы
+    панель целиком влезала). None/недоступное значение -> легаси-позиция
     (default_x/default_y - прежний жёсткий вид панели). Результат зажат в
-    экран (страховка при неточном block_w/block_h)."""
+    экран (страховка при неточном block_w/block_h).
+
+    Y привязан к верхнему краю намеренно: раньше он считался от свободного
+    места (sh - block_h), и панель, у которой стало больше строк, уезжала
+    вверх ровно на прирост высоты - визуально "росла в обе стороны" от
+    центра. Теперь верхняя кромка стоит на месте, высота растёт только вниз."""
     def _axis(v, free, default):
         if v is None:
             return int(default)
@@ -364,7 +382,8 @@ def panel_pos(sw, sh, block_w, block_h, pos_x_pct, pos_y_pct, default_x, default
         return int(free * p / 100.0)
 
     x = _axis(pos_x_pct, int(sw) - int(block_w), default_x)
-    y = _axis(pos_y_pct, int(sh) - int(block_h), default_y)
+    # Свободное место по Y здесь - высота экрана: точка отсчёта - верх панели.
+    y = _axis(pos_y_pct, int(sh), default_y)
     x = max(0, min(x, max(0, int(sw) - int(block_w))))
     y = max(0, min(y, max(0, int(sh) - int(block_h))))
     return x, y
@@ -377,14 +396,19 @@ def render_spectator_block(
     screen_size=None,
     pos_x_pct=None,   # X в % (0=левый край, 100=правый); None = легаси-вид
     pos_y_pct=None,   # Y в % (0=верх, 100=низ); None = легаси (по центру)
-    font_path=None,   # мёртв (тело использует _fd/font_id); оставлен для
-                      # совместимости вызова из esp/core - снос синхронно с core
+    # мёртв (тело использует _fd/font_id); оставлен для совместимости вызова из esp/core - снос…
+    font_path=None,
     font_handle=None, # мёртв по той же причине
     font_size=16,
-    font_id=None
+    font_id=None,
+    bg_opacity=92,
+    text_opacity=100,
+    always=False,     # True: панель видна и при пустом списке (пассивный режим)
 ):
     try:
-        if not enabled or not spectators:
+        if not enabled:
+            return
+        if not spectators and not always:
             return
 
         sw = sh = 0
@@ -401,10 +425,15 @@ def render_spectator_block(
             names.append((s.get("name") or "UNKNOWN").strip())
 
         if not names:
-            return
+            if not always:
+                return
+            names = ["Нет зрителей"]
 
-        title = "Spectators ({}):".format(len(names))
-        cols = _panel_colors(pme)
+        # Счётчик - по реальным зрителям: заглушка пустого списка не должна
+        # превращаться в "Наблюдатели (1)".
+        count = len(spectators) if spectators else 0
+        title = "Наблюдатели ({}):".format(count)
+        cols = _panel_colors(pme, bg_opacity, text_opacity)
 
         pad_x = 14
         pad_y = 10
@@ -424,9 +453,8 @@ def render_spectator_block(
         pme.draw_rectangle(x, y, 3, block_h, cols["accent"])
 
         try:
-            # Локальный импорт - НЕ поднимать на уровень модуля: esp/__init__
-            # тянет core, core тянет spectator - верхнеуровневый импорт даёт
-            # цикл. Обход осознанный, проверен рантаймом.
+            # Локальный импорт - НЕ поднимать на уровень модуля: esp/__init__ тянет core, core тянет spectator
+            # - верхнеуровневый импорт даёт цикл.
             from features.esp.fonts import draw_text as _fd
             _fd(title, x + pad_x, y + pad_y, size=title_size, color=cols["title"])
 

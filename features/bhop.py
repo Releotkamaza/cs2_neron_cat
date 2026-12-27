@@ -1,6 +1,7 @@
 from functions import memfuncs
 from functions import logutil
 from functions.process_watcher import ProcessConnector
+from features import game_state
 import win32api
 import win32gui
 import time
@@ -17,37 +18,18 @@ AIRACCEL = 12.0          # sv_airaccelerate
 TICK = 1.0 / 64.0        # тик сервера
 STRAFE_INVERT_KEYS = False  # True, если разгонит назад/вбок (зеркалит пару)
 
-# Значения кнопки прыжка. Игра видит прыжок как ПЕРЕХОД 256 -> 65537 между
-# соседними usercmd (edge), постоянное значение эджей не даёт.
+# Кнопка прыжка: игра видит прыжок как переход 256 -> 65537 между usercmd.
 JUMP_PRESS = 65537
 JUMP_IDLE = 256
 
-# ==================== ТАЙМИНГ ПРЫЖКА ====================
-# Схема взята у VESTA (features/misc/bhop.cpp) и адаптирована под наш канал
-# (запись ButtonJump в память, а не инжект клавиши):
-#
-#  * жмём ОДИН раз за игровой тик - на смене m_flSimulationTime. Повторный
-#    пресс внутри того же тика CS2 считает спамом и «съедает» прыжок;
-#  * пресс держим РОВНО ОДИН тик (17 мс): за это время хотя бы одна сборка
-#    usercmd гарантированно видит кнопку нажатой. Держать дольше нельзя:
-#    на перепаде высоты полёт короче hold, кнопка остаётся зажатой в момент
-#    приземления -> перехода 256->65537 нет -> прыжок не срабатывает, скорость
-#    сбивает трение (симптом: на ступеньках/перепадах ~190 вместо ~300);
-#  * если за HOLD_MAX игра так и не отпустила землю - прыжок не засчитан:
-#    снимаем пресс (256), выжидаем больше тика и пробуем ещё раз. Это
-#    единственный повтор, непрерывной волны 65537/256 больше нет;
-#  * момент нажатия после приземления слегка размазан (humanize) в пределах
-#    BhopPressSpreadMs, по умолчанию 0..2 мс - окно сохранения скорости узкое.
+# Тайминг по мотивам VESTA: один пресс на тик (смена m_flSimulationTime), hold ровно тик.
 FL_ONGROUND = 1
-GROUND_ENTITY_NONE = -1       # handle 0xFFFFFFFF, прочитанный как int
+GROUND_ENTITY_NONE = -1       # 0xFFFFFFFF, прочитанный как int
 
-JUMP_HOLD_MIN = 0.016         # пресс обязан накрыть хотя бы один тик
-JUMP_HOLD_MAX = 0.017         # ровно один тик: дольше = кнопка зажата при приземлении
-JUMP_RELEASE_GAP = 0.017      # > тика: игра обязана увидеть 256 до новой попытки
-PRESS_SPREAD_MS = 2.0         # humanize: разброс нажатия после приземления, мс
-# Пока НАШ пресс ещё не выставлен, кратковременное «моргание» флага земли
-# (склоны, ступеньки, край платформы) не считаем воздухом. Даём 2 тика.
-GROUND_GRACE = 0.030
+JUMP_HOLD_MAX = 0.017         # один тик
+JUMP_RELEASE_GAP = 0.017      # > тика: игра должна увидеть 256 до повтора
+PRESS_SPREAD_MS = 2.0         # humanize задержки нажатия, мс
+GROUND_GRACE = 0.030          # «моргание» флага земли ещё не воздух
 
 
 # Структурные константы entity-листа (в дампах их нет по определению)
@@ -62,10 +44,8 @@ DEG_PER_COUNT = 0.022     # градусов поворота на один ка
 # IPC-копия настроек раз в 25 мс (сталл IPC не должен ронять окно прыжка)
 OPTS_REFRESH = 0.025
 
-# Кэш фокуса: GetForegroundWindow/GetWindowText на 1 кГц = ~1000 Win-вызовов/с
-# (конвенция "вин-вызовы - кэш 0.25 с", триггер-прецедент). Смена окна
-# символов не печатает - 250 мс задержки безопасны. Курсор-гейт НЕ кэшируется:
-# он защищает ввод (стрейф-клавиши в чате), ему нужна нулевая задержка.
+# Кэш фокуса: Win-вызовы на каждый кадр дороги, 250 мс хватает. Курсор-гейт
+# не кэшируем - он защищает ввод в чате.
 FOCUS_REFRESH = 0.25
 _fg_cache_title = ""
 _fg_cache_ts = 0.0
@@ -233,24 +213,21 @@ def _read_sensitivity(processHandle, clientBaseAddress, Offsets):
 
 
 class JumpTiming:
-    """Прыжок «тапом» на приземлении, не чаще одного раза за игровой тик.
+    """Один тап на приземлении, не чаще раза за игровой тик (VESTA).
 
-    Схема (по мотивам VESTA): пресс привязан к смене m_flSimulationTime, а не
-    к свободному таймеру; держим его до выхода в воздух, но не дольше
-    JUMP_HOLD_MAX. Если прыжок не засчитан - снимаем, выжидаем больше тика и
-    пробуем ещё раз. Никакой непрерывной волны 65537/256, как в старой версии.
+    Непрерывной волны 65537/256 нет: пресс живёт один тик, повтор - только
+    если прыжок не засчитан.
     """
 
     def __init__(self):
         self.was_ground = False
-        self.ground_ts = 0.0        # когда последний раз видели «стоим на чём-то»
+        self.ground_ts = 0.0        # последнее «стоим на чём-то»
         self.mode = "idle"
         self.prev_mode = ""
         self.down = False           # наш пресс сейчас в памяти
         self.down_ts = 0.0
         self.arm_at = None          # когда разрешено нажать (None = не взведено)
-        self.tap_sim = None         # тик, в котором уже был тап (сбрасывается только reset)
-        # Счётчики только для дебага
+        self.tap_sim = None  # тик, в котором уже был тап.
         self.cnt_edge = 0
         self.cnt_reedge = 0
         self.cnt_air = 0
@@ -271,15 +248,12 @@ class JumpTiming:
                sim_time, now, spread_ms):
         """Возвращает записанное значение; mode - для дебага.
 
-        on_ground - сырое «стоим на чём-то» (m_fFlags | m_hGroundEntity).
-        sim_time - m_flSimulationTime локального павна (None, если оффсета
-        нет): меняется раз в игровой тик, по нему и считаем «новый тик».
-        spread_ms - humanize: задержка нажатия после приземления, 0..spread.
+        on_ground - m_fFlags | m_hGroundEntity; sim_time - m_flSimulationTime
+        (None, если оффсета нет); spread_ms - humanize задержки нажатия.
         """
         self.prev_mode = self.mode
 
-        # 1. Клавиша отпущена: всё в покой, пресс снять (256 нужен, чтобы
-        #    следующее нажатие снова дало эдж).
+        # Клавиша отпущена: в покой, снять пресс.
         if not space_held:
             if self.down:
                 self.down = False
@@ -298,8 +272,7 @@ class JumpTiming:
             in_air = (self.ground_ts == 0.0 or
                       (now - self.ground_ts) >= GROUND_GRACE)
             if in_air:
-                # Настоящий воздух: свой пресс снимаем (он уже сработал или
-                # уже бесполезен), эдж следующего прыжка будет новым.
+                # Настоящий воздух: снять пресс, следующий прыжок даст новый эдж.
                 if self.down:
                     self.down = False
                     memfuncs.ProcMemHandler.WriteInt(processHandle, jump_addr,
@@ -310,8 +283,8 @@ class JumpTiming:
                 self.arm_at = None
                 self.mode = "air"
                 return JUMP_IDLE
-            # «Моргание» флага земли: новый прыжок не начинаем, но уже
-            # нажатый держим дальше - иначе в памяти появится лишний эдж.
+            # «Моргание» флага земли: не начинаем новый прыжок, но нажатый
+            # держим - иначе в памяти появится лишний эдж.
             if self.down:
                 if (now - self.down_ts) < JUMP_HOLD_MAX:
                     memfuncs.ProcMemHandler.WriteInt(processHandle, jump_addr,
@@ -321,9 +294,7 @@ class JumpTiming:
                 self.down = False
                 memfuncs.ProcMemHandler.WriteInt(processHandle, jump_addr,
                                                  JUMP_IDLE)
-                # Возврат земли после снятия = новое приземление (короткий
-                # полёт на перепаде высоты). Без сброса фронта прыжок ждал бы
-                # arm_at и терял ещё один-два тика на трение.
+                # Возврат земли после снятия = новое приземление.
                 self.was_ground = False
                 self.arm_at = now + JUMP_RELEASE_GAP
                 self.tap_sim = None
@@ -339,8 +310,7 @@ class JumpTiming:
                 spread = 0.0
             self.arm_at = now + random.uniform(0.0, spread)
 
-        # 3. Держим пресс. Пишем каждый проход цикла: игра может обновлять
-        #    свою кнопку из реального ввода, и одна запись «испарится».
+        # 3. Держим пресс: игра может перебить кнопку реальным вводом.
         if self.down:
             if (now - self.down_ts) < JUMP_HOLD_MAX:
                 memfuncs.ProcMemHandler.WriteInt(processHandle, jump_addr,
@@ -411,9 +381,7 @@ def Bhop_Update(processHandle, clientBaseAddress, Offsets, opts, engine,
             processHandle,
             clientBaseAddress + Offsets.offset.dwLocalPlayerController)
         if not localPlayer:
-            # Сброс перед выходом: иначе зажатые A/D (keybd_event) и
-            # ButtonJump=65537 остаются висеть до следующего удачного кадра,
-            # а при повторяющемся сбое чтения - навсегда.
+            # Сброс, иначе зажатые клавиши и 65537 висят до следующего кадра.
             engine.reset()
             timing.reset(processHandle, clientBaseAddress + Offsets.offset.ButtonJump)
             return
@@ -441,9 +409,8 @@ def Bhop_Update(processHandle, clientBaseAddress, Offsets, opts, engine,
             processHandle, localPawn + Offsets.offset.m_fFlags)
         ground_flags = bool(flags & FL_ONGROUND)
 
-        # m_hGroundEntity - вторая опора: на склонах, ступеньках и краях
-        # m_fFlags «моргает», из-за чего пресс уходил в воздух и прыжок
-        # съедался. Handle 0xFFFFFFFF (в int = -1) = под ногами ничего.
+        # m_hGroundEntity - вторая опора: m_fFlags «моргает» на склонах и
+        # ступеньках. Handle 0xFFFFFFFF читается как -1.
         ground_ent = False
         o_hground = int(getattr(Offsets.offset, "m_hGroundEntity", 0) or 0)
         if o_hground:
@@ -455,8 +422,8 @@ def Bhop_Update(processHandle, clientBaseAddress, Offsets, opts, engine,
                 ground_ent = False
         on_ground = ground_flags or ground_ent
 
-        # m_flSimulationTime меняется раз в игровой тик - по нему жать не чаще
-        # одного раза за тик (VESTA). Нет оффсета - работаем без привязки.
+        # m_flSimulationTime меняется раз в тик - по нему жмём не чаще раза
+        # за тик. Нет оффсета - работаем без привязки.
         sim_time = None
         o_sim = int(getattr(Offsets.offset, "m_flSimulationTime", 0) or 0)
         if o_sim:
@@ -473,7 +440,7 @@ def Bhop_Update(processHandle, clientBaseAddress, Offsets, opts, engine,
         dbg["flags"] = int(ground_flags)
         dbg["gent"] = int(ground_ent)
 
-        # === БХОП: тап на приземлении, один за игровой тик ===
+        # --- БХОП: тап на приземлении, один за игровой тик ---
         w = timing.update(processHandle, jump_addr, space_held, on_ground,
                           sim_time, time.perf_counter(),
                           opts.get("BhopPressSpreadMs", PRESS_SPREAD_MS))
@@ -484,13 +451,13 @@ def Bhop_Update(processHandle, clientBaseAddress, Offsets, opts, engine,
         dbg["cnt_e"] = timing.cnt_edge
         dbg["cnt_r"] = timing.cnt_reedge
 
-        # === АВТОСТРЕЙФ ===
+        # --- АВТОСТРЕЙФ ---
         if not opts.get("EnableBhopAutoStrafe", False):
             engine.reset()
             return
 
-        # Автострейф - как раньше: ориентир именно m_fFlags. m_hGroundEntity
-        # на склонах держится дольше и сбрасывал бы стрейф на каждом прыжке.
+        # Автострейф по m_fFlags: m_hGroundEntity на склонах держится дольше
+        # и сбрасывал бы стрейф на каждом прыжке.
         if not space_held or ground_flags:
             engine.reset()
             return
@@ -516,10 +483,8 @@ def BhopThreadFunction(Options, Offsets):
     engine = StrafeEngine()
     timing = JumpTiming()
 
-    # ButtonJump - статический оффсет кнопки прыжка в client.dll и
-    # ЕДИНСТВЕННАЯ цель записи в bhop. Если его нет в дампе, jump_addr
-    # выродился бы в clientBaseAddress+0 (заголовок образа client.dll) -
-    # запись туда повредила бы модуль и уронила игру. Лучше не работать.
+    # ButtonJump - единственная цель записи. Без оффсета адрес выродился бы
+    # в clientBaseAddress+0 (заголовок client.dll) - лучше не работать.
     if not int(getattr(Offsets.offset, "ButtonJump", 0) or 0):
         print("[bhop] нет оффсета ButtonJump в дампе - модуль отключён. "
               "Обнови output/ (запусти CS2, потом cs2-dumper -f json)", flush=True)
@@ -547,6 +512,8 @@ def BhopThreadFunction(Options, Offsets):
 
     dbg = {}
     dbg_ts = 0.0
+    # Заставка завершения матча: один раз снять пресс/клавиши и молчать.
+    _rest_done = False
 
     while True:
         try:
@@ -563,6 +530,25 @@ def BhopThreadFunction(Options, Offsets):
             h = connector.ensure_process()
             client = connector.ensure_module("client.dll")
 
+            # Завершение матча (game_state.in_rest): отпускаем клавиши и возвращаем ButtonJump в покой ОДИН
+            # раз, дальше спим. Писать кнопки в момент финализации игры нельзя.
+            try:
+                _rest = game_state.in_rest(game_state.refresh(
+                    h, client, Offsets.offset, max_age=0.25))
+            except Exception:
+                _rest = False
+            if _rest:
+                if not _rest_done:
+                    _rest_done = True
+                    engine.reset()
+                    try:
+                        timing.reset(h, client + Offsets.offset.ButtonJump)
+                    except Exception:
+                        pass
+                time.sleep(0.05)
+                continue
+            _rest_done = False
+
             dbg.clear()
             Bhop_Update(h, client, Offsets, local_opts, engine, timing, dbg)
 
@@ -570,9 +556,8 @@ def BhopThreadFunction(Options, Offsets):
                 now2 = time.time()
                 active = dbg.get("space") == 1 or dbg.get("mode") in ("edge", "press", "retry")
 
-                # Пока прыгаем: печать на каждую смену режима (реальная
-                # хронология тайминга) и не реже раза в 100 мс.
-                # Вне прыжков - раз в секунду (пульс).
+                # Пока прыгаем: печать на каждую смену режима (реальная хронология тайминга) и не реже раза в 100
+                # мс. Вне прыжков - раз в секунду (пульс).
                 if active:
                     if dbg.get("mode_changed") or (now2 - dbg_ts) >= 0.1:
                         dbg_ts = now2

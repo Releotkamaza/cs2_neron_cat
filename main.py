@@ -1,5 +1,24 @@
 import sys
+import traceback
 
+
+def _fatal_to_console(exc_type, exc, tb):
+    """Фатальная ошибка запуска - ТОЛЬКО в консоль, без лишних файлов.
+
+    Пишем и в ИСХОДНЫЙ stderr (sys.__stderr__), и в текущий: при pythonw
+    консоли нет вообще (оба None) и писать некуда - это штатно для запуска
+    через start_nw.bat. Для start_fw.bat traceback виден в окне консоли."""
+    text = "".join(traceback.format_exception(exc_type, exc, tb))
+    for stream in (sys.__stderr__, sys.stderr):
+        try:
+            if stream is not None:
+                stream.write("\n[neron_cat] ОШИБКА ЗАПУСКА:\n" + text + "\n")
+                stream.flush()
+        except Exception:
+            pass
+
+
+sys.excepthook = _fatal_to_console
 
 import globals
 import random
@@ -16,11 +35,17 @@ from features import antiflash
 from features import autoaccept
 from features import triggerbot
 from features import bhop
-from features import spectator
-from features import nosmoke
+from features import spectator 
+from features import votes
+from features import nosmoke    
+from features import grenade_helper
 from features import glow
 from features import bvh
+from features import game_state
+from features import autofocus
+from features import monitors
 from GUI import gui_mainloop
+from GUI import esp_layout_editor
 from GUI import gui_util
 from types import SimpleNamespace
 import multiprocessing
@@ -33,22 +58,15 @@ from functions.process_watcher import ProcessConnector
 from functions import sys_hotkeys as _sys_hotkeys_mod
 from functions import proc_guard
 
-# Окно консоли (при запуске без сокрытия) убираем ИЗ ПАНЕЛИ ЗАДАЧ,
-# но оставляем видимым: в консоли должен быть только приветственный
-# баннер и ссылка, весь остальной вывод - в runtime-лог (globals).
+# Окно консоли (при запуске без сокрытия) убираем ИЗ ПАНЕЛИ ЗАДАЧ, но оставляем видимым: в консоли
+# должен быть только приветственный баннер и ссылка, весь остальной вывод - в…
 try:
     from functions import taskbar as _taskbar_mod
     _taskbar_mod.hide_console_from_taskbar()
 except Exception:
     pass
 
-# Хоткеи чита ("открыть окно"/"закрыть чита") НЕ висят здесь намертво:
-# они настраиваются в GUI (Hotkey_OpenMenu / Hotkey_CloseCheat) и
-# опрашиваются в главном цикле - см. _sys_hotkeys().
-# Streamproof (скриншот-защита) оставлен на Home, как и раньше, но
-# регистрируется в блоке __main__: этот модуль реимпортируется процессом GUI
-# (multiprocessing spawn), и хоткей на уровне модуля сработал бы дважды -
-# одно нажатие Home давало бы два переключения, то есть ноль.
+# Хоткеи open/close настраиваются в GUI и опрашиваются в главном цикле.
 
 
 class ManagedConfig:
@@ -100,31 +118,19 @@ class ManagedConfig:
             pass
 
 
-# ---------- Сохранение конфига с дебаунсом ----------
-# Было: json.dump на КАЖДОЕ изменение галочки/слайдера - перетаскивание
-# слайдера давало сотни записей файла в секунду через IPC.
+# --- Сохранение конфига с дебаунсом ---
+# Было: json.dump на КАЖДОЕ изменение галочки/слайдера - перетаскивание слайдера давало сотни
+# записей файла в секунду через IPC.
 _SAVE_MIN_INTERVAL = 0.5
 _last_save_ts = 0.0
 _save_pending = None
 
 
 def _do_save(options):
-    """Атомарно записать настройки.
+    """Атомарно записать настройки (utf-8, без .bak).
 
-    Раньше было `open(SAVE_FILE, 'w')` + json.dump: если процесс убивали
-    (или вылетал) в момент записи - файл оставался ОБРЕЗАННЫМ, и при
-    следующем старте LoadConfig читал его как пустой dict -> все настройки
-    слетали на дефолты. Теперь: пишем во временный файл, откладываем
-    flush+fsync, переименовываем через os.replace (атомарно). Никаких
-    .bak: os.replace не оставляет полузаписанного файла, копия не нужна.
-
-    Кодировка - ВСЕГДА utf-8 (и при чтении, и при записи): в файле есть
-    не-ASCII значения ("Точка" и т.п.), и чтение без кодировки на Windows
-    брало cp1251 -> в значения попадал МУСОР, который потом записывался
-    обратно. Именно так настройки и слетели."""
-    # Имя tmp своё у каждого процесса: settings.json пишут и главный процесс,
-    # и GUI (он получает ManagedConfig с этой же save-функцией). С общим
-    # именем один процесс переименовывал файл, который другой ещё дописывал.
+    tmp + fsync + os.replace: обрыв записи не оставит обрезанный файл.
+    tmp-имя своё у каждого процесса - settings.json пишут и main, и GUI."""
     tmp = globals.SAVE_FILE + ".%d.tmp" % os.getpid()
     try:
         with open(tmp, 'w', encoding='utf-8') as fp:
@@ -134,7 +140,7 @@ def _do_save(options):
                 os.fsync(fp.fileno())
             except Exception:
                 pass
-        # предыдущая версия больше не копируется в .bak: запись атомарная
+        # атомарный replace: .bak больше не нужен
         os.replace(tmp, globals.SAVE_FILE)
     except Exception as e:
         logutil.debug("[main] save settings failed: %r" % (e,))
@@ -147,7 +153,13 @@ def _do_save(options):
 
 def SaveConfig(options):
     """Не чаще раза в _SAVE_MIN_INTERVAL; промежуточное значение ждёт
-    в _save_pending и сбрасывается главным циклом / _clean_exit."""
+    в _save_pending и сбрасывается главным циклом / _clean_exit.
+
+    В _save_pending кладём ССЫЛКУ на общий Manager-словарь, а не копию:
+    копия, снятая в момент изменения, при отложенном сбросе (в GUI он
+    бывает только при закрытии окна - через минуты) затирала settings.json
+    более старым состоянием, чем текущее. Именно из-за этого после
+    перезапуска "подгружался не тот конфиг"."""
     global _last_save_ts, _save_pending
     now = time.time()
     if now - _last_save_ts >= _SAVE_MIN_INTERVAL:
@@ -155,7 +167,7 @@ def SaveConfig(options):
         _last_save_ts = now
         _save_pending = None
     else:
-        _save_pending = dict(options)
+        _save_pending = options
 
 
 def FlushPendingSave():
@@ -166,13 +178,36 @@ def FlushPendingSave():
         _last_save_ts = time.time()
 
 
+def _target_fps_for(fps, maxfps, use_vsync):
+    """Целевой FPS оверлея. vsync - авто; maxfps=0 - авто (частота
+    монитора + 1, не ниже 120); maxfps>0 - пользовательский лимит (любое
+    значение 1..480, в т.ч. меньше 60; раньше 1..59 молча игнорировалось)."""
+    try:
+        hz = int(fps or 0)
+    except Exception:
+        hz = 0
+    if hz <= 0:
+        return 240
+    if use_vsync:
+        return min(max(hz * 2 + 30, 144), 360)
+    try:
+        mf = int(maxfps or 0)
+    except Exception:
+        mf = 0
+    if mf > 0:
+        return min(mf, 480)
+    return max(120, hz + 1)
+
+
 def _read_settings_file(path):
-    """Прочитать settings.json (utf-8; при ошибке - cp1251/latin-1).
+    """Прочитать settings.json (utf-8, в т.ч. с BOM; при ошибке - cp1251/latin-1).
 
     Файл может остаться в кодировке от старой версии - тогда читаем
     латиницей, иначе значения с не-ASCII (например "Точка") превратятся
-    в мусор, который потом запишется обратно и настройки "слетят"."""
-    for enc in ("utf-8", "cp1251", "latin-1"):
+    в мусор, который потом запишется обратно и настройки "слетят".
+    utf-8-sig первым: Блокнот сохраняет JSON с BOM, а обычный utf-8 на BOM
+    падал JSONDecodeError и конфиг молча сбрасывался на дефолты."""
+    for enc in ("utf-8-sig", "cp1251", "latin-1"):
         try:
             with open(path, "r", encoding=enc) as fp:
                 data = json.load(fp)
@@ -194,20 +229,23 @@ def LoadConfig():
     else:
         loaded = _read_settings_file(globals.SAVE_FILE)
         if not isinstance(loaded, dict):
-            # Файл бит/пуст - молча работаем на дефолтах (резервных копий
-            # больше не держим: запись атомарная, полуфайлов не бывает).
+            # Файл бит/пуст - молча работаем на дефолтах. Копию битого файла оставляем рядом (*.bad), чтобы
+            # настройки не пропали безвозвратно при следующей перезаписи settings.json.
+            try:
+                import shutil as _shutil
+                _shutil.copy2(globals.SAVE_FILE, globals.SAVE_FILE + ".bad")
+            except Exception:
+                pass
             loaded = {}
-        # Мерж с дефолтами: сохранённое поверх, недостающие ключи добираются.
-        # settings.json от старой версии больше не даёт KeyError в воркерах.
+        # Мерж с дефолтами: сохранённое поверх, недостающие ключи добираются. settings.json от старой
+        # версии больше не даёт KeyError в воркерах.
         merged = dict(globals.CHEAT_SETTINGS)
         merged.update(loaded)
         # Однократная миграция: клавиша старого ESP-тогла переезжает
         # в общий движок. Новые бинды её перезаписывают, ключ-источник мёртв.
         if not merged.get("ToggleKey_EnableESP", 0) and merged.get("ESPMasterKey", 0):
             merged["ToggleKey_EnableESP"] = merged["ESPMasterKey"]
-        # Миграция мультипозиционных тумблеров (v7): старые bool-галочки ->
-        # строковый режим. Присутствие ключа проверяем в loaded, а не в
-        # merged (иначе дефолт из CHEAT_SETTINGS маскирует старый конфиг).
+        # Миграция мультипозиционных тумблеров (v7): старые bool-галочки -> строковый режим.
         if "NoScopeCrosshairMode" not in loaded:
             if loaded.get("EnableNoScopeDot"):
                 merged["NoScopeCrosshairMode"] = "Точка"
@@ -224,8 +262,8 @@ def LoadConfig():
             merged["ToggleKey_TriggerbotMode"] = merged["ToggleKey_EnableTriggerbot"]
         if not merged.get("ToggleKey_NoScopeCrosshairMode") and merged.get("ToggleKey_EnableNoScopeDot"):
             merged["ToggleKey_NoScopeCrosshairMode"] = merged["ToggleKey_EnableNoScopeDot"]
-        # v8.4.3: мастер-ключ панели "Активные функции" переименован
-        # (ActiveListKey -> ToggleKey_EnableActiveList, бинд в hover-попапе).
+        # v8.4.3: мастер-ключ панели "Активные функции" переименован (ActiveListKey ->
+        # ToggleKey_EnableActiveList, бинд в hover-попапе).
         if not merged.get("ToggleKey_EnableActiveList") and merged.get("ActiveListKey"):
             merged["ToggleKey_EnableActiveList"] = merged["ActiveListKey"]
         # Производные bool-ключи: держим согласованными с режимами.
@@ -236,26 +274,29 @@ def LoadConfig():
         merged["EnableTriggerbot"] = _tbm != "Выкл"
         merged["TriggerbotWallbang"] = _tbm == "Releotkamaza"
         merged["TriggerbotMixed"] = _tbm == "Mixed"
-        # AimPosition: в старых конфигах мог лежать int-слот (0..3 =
-        # Head/Neck/Torso/Leg, см. aimbot._AIM_LEGACY_INT_TO_NAME). GUI
-        # работает со строковыми id; иначе показывал бы "Голова", а аим
-        # целился бы в другую точку.
+        # AimPosition: в старых конфигах мог лежать int-слот (0..3 = Head/Neck/Torso/Leg, см.
+        # aimbot._AIM_LEGACY_INT_TO_NAME).
         _ap = merged.get("AimPosition", "Head")
         if isinstance(_ap, int) and not isinstance(_ap, bool):
             merged["AimPosition"] = (
                 ("Head", "Neck", "Torso", "Leg")[_ap]
                 if 0 <= _ap < 4 else "Head")
+        # Прозрачности окон стали общими (OverlayBgOpacity/OverlayTextOpacity):
+        # старые ключи только диагностики больше не используются.
+        merged.pop("OverlayDiagBgOpacity", None)
+        merged.pop("OverlayDiagTextOpacity", None)
+        # Служебные флаги fovchanger (не настройки): autosave settings.json пишет весь SharedOptions,
+        # поэтому True из прошлого сеанса вернулось бы с загрузкой и оверлей/фича стартовали бы в…
+        merged["NoScopeActive"] = False
+        merged["NoScopeWideZoom"] = False
         globals.CHEAT_SETTINGS = merged
 
 
 def _warn_if_not_admin():
     """Предупредить, если чит запущен без прав администратора.
 
-    Проверка нужна потому, что при elevated Steam/CS2 OpenProcess и запись
-    в память падают с AccessDenied - без админа не работают ESP/glow/FOV,
-    dumper не снимает output/. Ошибку мы глотаем (её не видно), поэтому
-    хотя бы на старте честно скажем, в чём может быть дело.
-    """
+    Elevated Steam/CS2 не даст OpenProcess/WPM; проверка не блокирует
+    запуск (fail-open при ошибке)."""
     try:
         import ctypes
         if ctypes.windll.shell32.IsUserAnAdmin():
@@ -315,6 +356,12 @@ if __name__ == "__main__":
 
     multiprocessing.freeze_support()
 
+    # GC: оверлей создаёт много короткоживущих кортежей/объектов за кадр.
+    try:
+        gc.set_threshold(3000, 20, 20)
+    except Exception:
+        pass
+
     # Streamproof по Home - только в главном процессе (см. комментарий выше).
     try:
         keyboard.add_hotkey("home",
@@ -322,11 +369,8 @@ if __name__ == "__main__":
     except Exception as _e:
         logutil.debug("[main] streamproof hotkey: %r" % (_e,))
 
-    # Job Object kill-on-close - ДО Manager и воркеров: все spawn-дети
-    # наследуют членство в job, и при смерти главного процесса (в т.ч.
-    # os._exit из watchdog, TerminateProcess, нативное падение) ядро само
-    # убивает всё дерево. Это лечит сирот pythonw, которые оставались
-    # после End: os._exit не выполняет atexit, и _shutdown не успевал.
+    # Job Object kill-on-close - ДО Manager и воркеров: все spawn-дети наследуют членство в job, и при
+    # смерти главного процесса (в т.ч. os._exit из watchdog, TerminateProcess, нативное…
     try:
         _job_ok = proc_guard.install_kill_on_close_job()
         logutil.debug("[main] proc_guard job: ok=%s err=%s"
@@ -339,10 +383,16 @@ if __name__ == "__main__":
     for _k, _lbl in toggle_registry.TOGGLE_FEATURES:
         globals.CHEAT_SETTINGS.setdefault(toggle_registry.toggle_key_name(_k), 0)
 
-    # Process & module
+    # Process: запуск не ждёт CS2.
     connector = ProcessConnector("cs2.exe", modules=["client.dll"])
-    ProcessObject = connector.ensure_process()
-    ClientModuleAddress = connector.ensure_module("client.dll")
+
+    # Иконки оружия/гранат: есть кэш - просто читаем (пара мс), нет - сборка
+    # из VPK уходит в фоновый поток, панель не ждёт (functions/gameicons.py).
+    try:
+        from functions import gameicons
+        gameicons.ensure()
+    except Exception:
+        pass
 
     def _restore_game_state():
         """Вернуть игре её значения: наш FOV -> 90, яркость вспышки -> 255.
@@ -351,23 +401,29 @@ if __name__ == "__main__":
         крутятся в отдельных процессах и иначе снова перезапишут поля."""
         try:
             off = globals.GAME_OFFSETS.offset
-            p = connector.ensure_process()
-            c = connector.ensure_module("client.dll")
-            if not (p and c):
+            # Неблокирующее подключение: при закрытой игре выход не должен
+            # висеть в ожидании процесса (иначе остаётся процесс-зомби).
+            p = connector.ensure_process(timeout=0.0)
+            if not p:
+                return
+            c = connector.ensure_module("client.dll", timeout=0.0)
+            if not c:
                 return
             lp = memfuncs.ProcMemHandler.ReadPointer(p, c + off.dwLocalPlayerPawn)
             if not lp:
                 return
-            # ПАВН ДОЛЖЕН БЫТЬ ЖИВЫМ: в момент выхода павн может быть уже
-            # освобождён (смерть/смена карты) -> запись в освобождённую память
-            # кучи игры = отложенный краш клиента (write-after-free).
-            # Поэтому: сверяем lifeState/hp и только потом пишем.
+            # ПАВН ДОЛЖЕН БЫТЬ ЖИВЫМ: в момент выхода павн может быть уже освобождён (смерть/смена карты) ->
+            # запись в освобождённую память кучи игры = отложенный краш клиента (write-after-free).
             try:
-                _life = memfuncs.ProcMemHandler.ReadInt(p, lp + off.m_lifeState)
+                # m_lifeState - один байт (852, дальше m_bTakesDamage 853):
+                # ReadInt давал 0x100 при соседнем байте 1 - жив, если байт 0.
+                _life_raw = memfuncs.ProcMemHandler.ReadBytes(
+                    p, lp + off.m_lifeState, 1)
+                _life = _life_raw[0] if _life_raw else 255
                 _hp = memfuncs.ProcMemHandler.ReadInt(p, lp + off.m_iHealth)
             except Exception:
                 return
-            _alive = (0 < _hp <= 100) and (_life == 256)
+            _alive = (0 < _hp <= 100) and (_life == 0)
             if not _alive:
                 # Павн мёртв/не наш - в него НЕ пишем. Восстановление FOV и
                 # вспышки пропускаем: они относятся к живому игроку.
@@ -389,10 +445,15 @@ if __name__ == "__main__":
                     memfuncs.ProcMemHandler.WriteFloat(p, lp + off.m_flFlashMaxAlpha, 255.0)
                 except Exception:
                     pass
-            # Glow: воркеры terminate()-ты выше, но их последние WPM
-            # "glow ON" остались на каждом павне - оставляем игру чистой
-            # (цель #3 "не должна частично оставаться" при выходе). Снимаем
-            # ВСЕ поля свечения со ВСЕХ павнов одним обходом (трупы тоже).
+                # bhop пишет ButtonJump=65537; если воркер убили посреди пресса, вернуть покой.
+                try:
+                    _ob = int(getattr(off, "ButtonJump", 0) or 0)
+                    if _ob:
+                        memfuncs.ProcMemHandler.WriteInt(p, c + _ob, 256)
+                except Exception:
+                    pass
+            # Glow: воркеры terminate()-ты выше, но их последние WPM "glow ON" остались на каждом павне -
+            # оставляем игру чистой (цель #3 "не должна частично оставаться" при выходе).
             try:
                 from features import glow as _glowmod
                 _o_ent = int(getattr(off, "dwEntityList", 0) or 0)
@@ -403,7 +464,9 @@ if __name__ == "__main__":
                         p, c, 0, _o_ent, _o_lp, _o_hpp,
                         o_life=int(getattr(off, "m_lifeState", 0) or 0),
                         o_scene=int(getattr(off, "m_pGameSceneNode", 0) or 0),
-                        o_health=int(getattr(off, "m_iHealth", 0) or 0))
+                        o_health=int(getattr(off, "m_iHealth", 0) or 0),
+                        o_hi=int(getattr(
+                            off, "dwGameEntitySystem_highestEntityIndex", 0) or 0))
             except Exception:
                 pass
 
@@ -431,10 +494,8 @@ if __name__ == "__main__":
                 _p.terminate()
             except Exception:
                 pass
-        # Дождаться реальной смерти: terminate() асинхронен, а следующий шаг
-        # (_restore_game_state) должен идти после последних записей воркеров.
-        # Ждём СУММАРНО до 1 c (не по 0.4 на каждого - иначе 11 воркеров
-        # растянули бы выход на 4+ c и сработал бы watchdog), затем kill().
+        # Дождаться реальной смерти: terminate() асинхронен, а следующий шаг (_restore_game_state) должен
+        # идти после последних записей воркеров.
         _deadline = time.time() + 1.0
         while time.time() < _deadline:
             if not any(_p.is_alive() for _p in _children):
@@ -444,12 +505,27 @@ if __name__ == "__main__":
             try:
                 if _p.is_alive():
                     _p.kill()
-                    _p.join(0.2)
             except Exception:
                 pass
-        # Дать terminate()-тым glow-воркерам дописать in-flight WPM
-        # (до ~1 мс на запись), чтобы наш glow-clear ниже не был
-        # перезаписан их последней "glow ON" записью (гонка на terminate).
+        _kill_deadline = time.time() + 1.0
+        for _p in _children:
+            _left = _kill_deadline - time.time()
+            if _left <= 0.0:
+                break
+            try:
+                if _p.is_alive():
+                    _p.join(min(0.2, _left))
+            except Exception:
+                pass
+        # terminate/kill не исполняет finally в дочернем процессе: могли остаться
+        # LEFTDOWN (triggerbot/autoaccept) и A/D (bhop). Отпускаем из главного.
+        try:
+            from functions import gameinput as _ginput
+            _ginput.release_injected_input()
+        except Exception:
+            pass
+        # Дать terminate()-тым glow-воркерам дописать in-flight WPM (до ~1 мс на запись), чтобы наш
+        # glow-clear ниже не был перезаписан их последней "glow ON" записью (гонка на terminate).
         time.sleep(0.2)
         _restore_game_state()
         try:
@@ -464,16 +540,13 @@ if __name__ == "__main__":
             pass
 
     def _clean_exit():
-        # Страховка: если _shutdown залипнет (Manager.shutdown, чтение игры,
-        # fsync диска), процесс всё равно обязан умереть - иначе он остаётся
-        # в фоне (pythonw без окна) и держит FOV/glow. Три секунды - с запасом
-        # больше штатного времени (terminate воркеров до 1 c + glow-clear +
-        # сохранение).
+        # Страховка: если _shutdown залипнет (Manager.shutdown, чтение игры, fsync диска), процесс всё
+        # равно обязан умереть - иначе он остаётся в фоне (pythonw без окна) и держит FOV/glow.
         try:
             import threading as _th
 
             def _force_exit():
-                time.sleep(3.0)
+                time.sleep(8.0)
                 os._exit(0)
 
             _th.Thread(target=_force_exit, daemon=True,
@@ -483,18 +556,13 @@ if __name__ == "__main__":
         _shutdown()
         os._exit(0)
 
-    # Выход по хоткею теперь настраиваемый (Hotkey_CloseCheat) и
-    # обрабатывается в главном цикле - см. _sys_hotkeys().
-    # Нормальный выход (закрытие окна оверлея, Ctrl+C, исключение) тоже
-    # обязан вернуть FOV/вспышку и сохранить конфиг. os._exit эту регистрацию
-    # не запускает, поэтому _clean_exit зовёт _shutdown() сам.
-    atexit.register(_shutdown)
+    # Выход по хоткею теперь настраиваемый (Hotkey_CloseCheat) и обрабатывается в главном цикле - см.
+    # _sys_hotkeys().
+    atexit.register(_clean_exit)
 
     # Config
     LoadConfig()
-    # Лог источника оффсетов: какой сборке соответствует дамп и когда он
-    # обновлён. Без этого после инцидента нельзя понять, какими оффсетами
-    # шла сессия (output/ перезаписывается при каждом старте).
+    # Лог источника оффсетов: какой сборке соответствует дамп и когда он обновлён.
     try:
         from functions import buildcheck as _bc
         _info = os.path.join(os.path.dirname(os.path.abspath(__file__)),
@@ -520,10 +588,6 @@ if __name__ == "__main__":
     Manager = multiprocessing.Manager()
     SharedOptions_M = Manager.dict(globals.CHEAT_SETTINGS)
     # Панель «Активные функции»: включённая галочка = видимая панель при старте.
-    # Колбэк галочки при старте не вызывается, поэтому застрявший
-    # ActiveListVisible=False (спрятано мастер-хоткеем - у юзера это Ctrl,
-    # а Ctrl в CS2 = присед!) выглядел как «список перестал работать».
-    # Пишем в память (Manager.dict), settings.json не трогаем.
     try:
         if bool(SharedOptions_M.get("EnableActiveList", False)):
             SharedOptions_M["ActiveListVisible"] = True
@@ -531,61 +595,53 @@ if __name__ == "__main__":
         pass
     SharedOptions = ManagedConfig(SharedOptions_M, save_function=SaveConfig)
 
-    # Служебные флаги процессов (не конфиг, в settings.json не пишется):
-    # "capture"  - GUI ставит на время захвата клавиши бинда, движки молчат;
-    # "config_ts"- метка применения профиля (main при хоткее, GUI при кнопке),
-    #              GUI перерисовывает ВСЕ виджеты при смене значения.
+    # Служебные флаги процессов (не конфиг, в settings.json не пишется): "capture" - GUI ставит на
+    # время захвата клавиши бинда, движки молчат; "config_ts"- метка применения профиля…
     SharedFlags = Manager.dict()
 
     # Профили конфигов: cfg/ + бинды переключения
     cfgmgr = config_manager.ConfigManager()
     cfg_engine = config_manager.ConfigHotkeyEngine(cfgmgr, SharedFlags)
 
-    # Offsets: обычный объект вместо Manager.Namespace. Прокси давал IPC
-    # round-trip на КАЖДОЕ чтение .offset.* - в bhop это ~8 IPC каждую
-    # миллисекунду, в ESP - несколько за кадр. Объект пиклится в воркеры
-    # один раз, дальше все чтения локальные. Оффсеты статичны после старта.
+    # Offsets: обычный объект вместо Manager.Namespace. Прокси давал IPC round-trip на КАЖДОЕ чтение
+    # .offset.* - в bhop это ~8 IPC каждую миллисекунду, в ESP - несколько за кадр.
     SharedOffsets = SimpleNamespace(offset=globals.GAME_OFFSETS)
 
     SharedRuntime = Manager.Namespace()
     SharedRuntime.spectators = []
+    SharedRuntime.votes = {}
+    SharedRuntime.votesTs = 0.0
+    SharedRuntime.grenade_projectiles = []
     # (строка SharedOptions["EnableShowSpectators"] = True убрана: она
-    #  затирала сохранённую галочку при каждом запуске; дефолт и так True)
+    # затирала сохранённую галочку при каждом запуске; дефолт и так True)
 
-    # Общий движок тоггл-хоткеев: реестр и логика в functions/toggle_registry.py.
-    # Поглотил пер-фичевые опросы ESP (был здесь, в лупе) и триггера (был
-    # в воркере). Тоглы работают и при закрытой игре.
+    # Общий движок тоггл-хоткеев: реестр и логика в functions/toggle_registry.py. Тоглы работают и при
+    # закрытой игре.
     hotkey_engine = toggle_registry.HotkeyEngine()
 
     GUI_proc = multiprocessing.Process(target=gui_mainloop.run_gui, args=(SharedOptions, SharedRuntime, SharedFlags,))
-    # daemon=True: GUI - окно, а не самостоятельный сервис. Без этого
-    # multiprocessing._exit_function при завершении главного потока
-    # НАВСЕГДА join-ит живой GUI (он не daemon) - главный процесс висит
-    # с окном настроек, воркеры уже убиты, FOV не восстановлен.
+    # daemon=True: GUI - окно, а не самостоятельный сервис.
     GUI_proc.daemon = True
     GUI_proc.start()
 
-    # Overlay
-    # exitKey=0xFFFF: у pyMeow по умолчанию exitKey=0x23 (VK_END) - его
-    # overlayLoop САМ закрывает окно по End, минуя наш SysHotkeyEngine.
-    # Тогда главный цикл заканчивался, а _clean_exit не вызывался: воркеры
-    # умирали как daemon, GUI оставался, FOV/glow не восстанавливались.
-    # 0xFFFF ВНЕ диапазона raylib-клавиш -> IsKeyPressed всегда false;
-    # End теперь обрабатывает чит (проверено: 0 закрывает окно сразу,
-    # потому что raylib считает KEY_NULL=0 нажатой).
+    # Редактор положения ESP - отдельное OS-окно (отдельный процесс со своим DPG-контекстом: DPG 2.3.1
+    # держит один viewport на процесс).
+    _ed_proc = None
+    _ed_req_done = 0.0
+    _ed_alive_written = 0
+
+    # минуя наш _clean_exit (воркеры/FOV/glow остаются). 0xFFFF вне диапазона raylib-клавиш, поэтому
+    # IsKeyPressed всегда false.
     esp.pme.overlay_init(title="ESP-Overlay", exitKey=0xFFFF)
-    # Оверлей не должен висеть отдельным окном в панели задач/Alt+Tab.
-    # WS_EX_TOOLWINDOW: окно работает как раньше, просто не отображается
-    # в списке окон.
+    # WS_EX_TOOLWINDOW: оверлея нет в панели задач/Alt+Tab.
     try:
         from functions import taskbar
-        # hard=True: окно GLFW создаётся видимым с WS_EX_APPWINDOW, Explorer
-        # успевает нарисовать кнопку ESP-Overlay. Смена стиля + короткий
-        # hide/show заставляют панель задач пересоздать кнопку без окна.
+        # успевает нарисовать кнопку ESP-Overlay. Смена стиля + короткий hide/show заставляют панель задач
+        # пересоздать кнопку без окна.
         taskbar.hide_from_taskbar("ESP-Overlay", hard=True)
     except Exception as e:
-        # Импорт/вызов taskbar падал молча (был баг ctypes.c_void) - окно
-        # оставалось в панели задач с иконкой питона. Теперь пишем в лог.
+        # Импорт/вызов taskbar падал молча (был баг ctypes.c_void) - окно оставалось в панели задач с
+        # иконкой питона. Теперь пишем в лог.
         try:
             _lp = globals.log_path("taskbar_state.log")
             if _lp:
@@ -602,25 +658,14 @@ if __name__ == "__main__":
         _maxfps = int(SharedOptions.get("ESP_MaxFps", 0) or 0)
     except Exception:
         _maxfps = 0
-    try:
-        if _use_vsync:
-            target_fps = min(max(int(fps) * 2 + 30, 144), 360)
-        elif _maxfps >= 60:
-            # Пользовательский лимит из вкладки «Разное».
-            target_fps = min(_maxfps, 480)
-        else:
-            # Без vsync: ограничение частотой монитора, чтобы оверлей не жёг
-            # GPU и не отнимал кадры у игры.
-            target_fps = max(120, int(fps) + 1)
-    except Exception:
-        target_fps = 240
+    # vsync: авто; без vsync: 0 = авто (частота монитора + 1, не ниже 120),
+    # 1..480 = пользовательский лимит из вкладки «Разное» (в т.ч. < 60).
+    target_fps = _target_fps_for(fps, _maxfps, _use_vsync)
     esp.pme.set_fps(target_fps)
     _fps_applied = target_fps
 
-    # vsync оверлея: FLAG_VSYNC_HINT=0x40 (raylib -> glfwSwapInterval(1)).
-    # Замеры на de_ancient: с vsync present ждёт 5-12 мс и оверлей падает до
-    # 70-110 fps; без него - 1.1 мс и 208 fps. По умолчанию vsync НЕ ставим.
-    # Файл esp_vsync.on рядом с main.py возвращает прежний режим.
+    # vsync оверлея: FLAG_VSYNC_HINT=0x40 (raylib -> glfwSwapInterval(1)). По умолчанию vsync НЕ
+    # ставим.
     if _use_vsync:
         esp.pme.set_window_flag(0x40)
 
@@ -656,10 +701,11 @@ if __name__ == "__main__":
     SharedBombState.bombTimeTotal = 40.0
     SharedBombState.bombBeingDefused = False
     SharedBombState.bombDefuseImpossible = False
+    SharedBombState.bombPlanting = False
+    SharedBombState.bombPlantTimeLeft = -1.0
+    SharedBombState.bombPlantTimeTotal = 3.0
+    SharedBombState.bombWorkerTs = 0.0
     SharedBombState.bombTimerText = ""
-    Bomb_proc = multiprocessing.Process(target=bombtimer.BombTimerThread, args=(SharedBombState, SharedOffsets,))
-    Bomb_proc.daemon = True
-    Bomb_proc.start()
 
     # No Smoke (separate worker)
     NoSmoke_proc = multiprocessing.Process(
@@ -670,46 +716,51 @@ if __name__ == "__main__":
     NoSmoke_proc.start()
     logutil.debug("[main] nosmoke worker: started")
 
-    # Glow: два писателя (lane 0 / lane 1). Каждый пишет павны со своим
-    # паритетом по ИНДЕКСУ СЛОТА контроллера (i & 1), два независимых
-    # темпа дробят "тёмное окно"
-    # глобального сброса m_iGlowType=0 на два параллельных цикла -
-    # остаточное мерцание стремится к нулю. При выключении фичи ОБА
-    # процесса делают полный проход снятия со ВСЕХ павнов (в т.ч. трупов).
-    Glow_proc_0 = multiprocessing.Process(
-        target=glow.GlowThreadFunction,
-        args=(SharedOptions, SharedOffsets, 0),
-        name="glow-lane-0"
+    # Трекинг летящих гранат (свои/чужие) для помощника гранат
+    GrenadeTrack_proc = multiprocessing.Process(
+        target=grenade_helper.GrenadeTrackThreadFunction,
+        args=(SharedOptions, SharedOffsets, SharedRuntime,),
+        name="grenade-track"
     )
-    Glow_proc_0.daemon = True
-    Glow_proc_0.start()
-    Glow_proc_1 = multiprocessing.Process(
-        target=glow.GlowThreadFunction,
-        args=(SharedOptions, SharedOffsets, 1),
-        name="glow-lane-1"
-    )
-    Glow_proc_1.daemon = True
-    Glow_proc_1.start()
-    logutil.debug("[main] glow workers: started (lane 0 + lane 1)")
+    GrenadeTrack_proc.daemon = True
+    GrenadeTrack_proc.start()
+    logutil.debug("[main] grenade track worker: started")
 
-    # Spectator monitor
-    Spectator_proc = multiprocessing.Process(
-        target=spectator.SpectatorThreadFunction,
-        args=(SharedOptions, SharedOffsets, SharedRuntime,)
+    # Glow: два писателя с паритетом по индексу слота (i & 1) - два темпа дробят тёмное окно
+    # глобального сброса m_iGlowType=0.
+    Glow_proc = multiprocessing.Process(
+        target=glow.GlowLanesProcess,
+        args=(SharedOptions, SharedOffsets),
+        name="glow-lanes"
     )
-    Spectator_proc.daemon = True
-    Spectator_proc.start()
-    logutil.debug("[main] spectator monitor: started")
+    Glow_proc.daemon = True
+    Glow_proc.start()
+    logutil.debug("[main] glow workers: started (lane 0 + lane 1, one process)")
+
+    # Спектаторы + голосования + таймер бомбы: три лёгких монитора в ОДНОМ процессе (три потока, см.
+    # features/monitors.py).
+    Monitor_proc = multiprocessing.Process(
+        target=monitors.MonitorWorker,
+        args=(SharedOptions, SharedOffsets, SharedRuntime, SharedBombState),
+        name="monitors"
+    )
+    Monitor_proc.daemon = True
+    Monitor_proc.start()
+    logutil.debug("[main] monitors (spectator+votes+bomb): one process started")
 
     overlay_logged_once = False
     _gc_counter = 0
     _gc_last_time = time.time()
     _opts_ts = 0.0
     _esp_err_ts = 0.0
-    _proc_fail_streak = 0
+    _awaiting_game = False
+    _last_round = None
+    _was_live = None
     _map_ts = 0.0
     _fov_restart_ts = 0.0
+    _fov_restart_streak = 0
     _trig_restart_streak = 0
+    _bomb_restart_streak = 0
     _exit_check_ts = 0.0
     # Оверлей/GUI: убрать из панели задач + своя иконка (если .ico есть).
     # Окно оверлея создаётся асинхронно, поэтому повторяем попытку из цикла.
@@ -723,29 +774,23 @@ if __name__ == "__main__":
         _taskbar_ts = now
         try:
             from functions import taskbar
-            # ensure: ждёт окно и проверяет, что иконка реально встала
-            # (WM_SETICON мог не сработать - тогда повторяем на следующем
-            # круге, а не молча оставляем окно с иконкой питона).
-            # hard=False: окно уже скрыто жёстко при старте; повторный
-            # hide/show каждые 3 с дал бы мигание оверлея.
+            # ensure: ждёт окно и проверяет, что иконка реально встала (WM_SETICON мог не сработать - тогда
+            # повторяем на следующем круге, а не молча оставляем окно с иконкой питона).…
             taskbar.ensure("ESP-Overlay", timeout=0.0)
         except Exception:
             pass
 
-    # --- хоткеи чита: открыть/скрыть окно настроек / закрыть чита -------
-    # Клавиши настраиваются в GUI (Hotkey_OpenMenu / Hotkey_CloseCheat),
-    # опрашиваются по фронту нажатия. Пока GUI биндит клавишу - молчим,
-    # иначе бинд сработал бы как нажатие.
+    # --- хоткеи чита: открыть/скрыть окно настроек / закрыть чита ---
+    # Клавиши настраиваются в GUI (Hotkey_OpenMenu / Hotkey_CloseCheat), опрашиваются по фронту
+    # нажатия. Пока GUI биндит клавишу - молчим, иначе бинд сработал бы как нажатие.
     sys_hotkeys = _sys_hotkeys_mod.SysHotkeyEngine()
 
     def _sys_hotkeys(local_opts, Flags=None):
         try:
             for act in sys_hotkeys.poll(local_opts, Flags):
                 if act == "open":
-                    # Окно настроек скрыто из панели задач - открыть его
-                    # можно только отсюда (из процесса GUI не дойти).
-                    # Если окно уже открыто - прячем его (иначе его нечем
-                    # будет убрать с экрана).
+                    # Окно настроек скрыто из панели задач - открыть его можно только отсюда (из процесса GUI не
+                    # дойти). Если окно уже открыто - прячем его (иначе его нечем будет убрать с экрана).
                     try:
                         gui_util.toggle_dpg()
                     except Exception:
@@ -761,9 +806,8 @@ if __name__ == "__main__":
     while esp.pme.overlay_loop():
         _gc_now = time.time()
 
-        # gc: только молодое поколение и реже. Полная сборка (collect())
-        # морозила рендер на 5-20 мс каждые 3 секунды - это были периодические
-        # фризы оверлея. Пороговые сборки старших поколений python делает сам.
+        # gc: только молодое поколение и реже. Полная сборка (collect()) морозила рендер на 5-20 мс каждые
+        # 3 секунды - это были периодические фризы оверлея.
         _gc_counter += 1
         if _gc_counter >= 120 or (_gc_now - _gc_last_time) >= 5.0:
             gc.collect(0)
@@ -774,7 +818,7 @@ if __name__ == "__main__":
         if _save_pending is not None and (_gc_now - _last_save_ts) >= _SAVE_MIN_INTERVAL:
             FlushPendingSave()
 
-        # Локальная копия настроек раз в 100 мс (была каждый кадр - IPC round-trip)
+        # Локальная копия настроек раз в 100 мс (была каждый кадр - IPC round-trip).
         if _gc_now - _opts_ts >= 0.1:
             local_opts = dict(SharedOptions.items())
             _opts_ts = _gc_now
@@ -784,16 +828,13 @@ if __name__ == "__main__":
                     _mf = int(local_opts.get("ESP_MaxFps", 0) or 0)
                 except Exception:
                     _mf = 0
-                _want = min(_mf, 480) if _mf >= 60 else max(120, int(fps) + 1)
+                _want = _target_fps_for(fps, _mf, False)
                 if _want != _fps_applied:
                     esp.pme.set_fps(_want)
                     _fps_applied = _want
 
-        # Движки хоткеев: тогглы функций + переключение профилей конфигов.
-        # До ensure_process: работают и при закрытой/перезапускаемой игре.
-        # Хоткей-движок и конфиг-движок - ВНЕ try: падение в них убивало
-        # главный процесс, а падение = atexit = восстановление состояния
-        # игры (запись в память) в произвольный момент. Ловим здесь.
+        # Движки хоткеев: тогглы функций + переключение профилей конфигов. До ensure_process: работают и
+        # при закрытой/перезапускаемой игре.
         _apply_taskbar_helpers()
         try:
             hotkey_engine.poll(local_opts, SharedOptions, SharedFlags)
@@ -803,50 +844,114 @@ if __name__ == "__main__":
             _sys_hotkeys(local_opts, SharedFlags)
         except Exception:
             pass
-        # Выход из GUI: кнопка «Выход» (exit_request_ts) или закрытие окна
-        # настроек (gui_closed_ts, ставит сам GUI после destroy_context).
-        # Без этой проверки закрытое окно оставляло главный процесс и все
-        # воркеры висеть в фоне без единого видимого окна.
-        # Раз в 0.25 c: SharedFlags - Manager-прокси, IPC на каждый кадр
-        # (240 Гц) не нужен.
+        # Выход: кнопка «Выход» или закрытие окна (gui_closed_ts). Плюс страховка: GUI-процесс завершился
+        # (падение в render или End task).
         if _gc_now - _exit_check_ts >= 0.25:
             _exit_check_ts = _gc_now
             try:
+                if not GUI_proc.is_alive() and GUI_proc.exitcode is not None:
+                    logutil.debug("[main] GUI process died - exit")
+                    _clean_exit()
                 _exit_req = float(SharedFlags.get("exit_request_ts", 0.0) or 0.0)
                 _gui_gone = float(SharedFlags.get("gui_closed_ts", 0.0) or 0.0)
                 if _exit_req > 0.0 or _gui_gone > 0.0:
                     _clean_exit()
             except Exception:
                 pass
+            # Редактор положения ESP: запрос «открыть» (esp_editor_req) -> спавн процесса редактора (если ещё
+            # не запущен) + фокус; esp_editor_alive отражает, открыто ли окно редактора.
+            try:
+                _ed_req = float(SharedFlags.get("esp_editor_req", 0.0) or 0.0)
+                if _ed_req > _ed_req_done:
+                    _ed_req_done = _ed_req
+                    if _ed_proc is None or not _ed_proc.is_alive():
+                        if _ed_proc is not None:
+                            try:
+                                _ed_proc.join(0.0)
+                                _ed_proc.close()
+                            except Exception:
+                                pass
+                        _ed_proc = multiprocessing.Process(
+                            target=esp_layout_editor.run_esp_layout_editor,
+                            args=(SharedOptions, SharedFlags))
+                        _ed_proc.daemon = True
+                        _ed_proc.start()
+                    SharedFlags["esp_editor_focus"] = time.time()
+                _ed_alive = 1 if (_ed_proc is not None
+                                  and _ed_proc.is_alive()) else 0
+                if _ed_alive != _ed_alive_written:
+                    _ed_alive_written = _ed_alive
+                    SharedFlags["esp_editor_alive"] = _ed_alive
+            except Exception as _ed_err:
+                logutil.debug(f"[main] esp editor: {_ed_err}")
         try:
             cfg_engine.poll(local_opts, SharedOptions)
         except Exception:
             pass
 
+        # Неблокирующее подключение к CS2: если игра не запущена или перезапускается,
+        # ensure_process(timeout=0) сразу вернёт None, а цикл продолжит крутиться (пустой кадр/предпоказ,
+        # хоткеи…
+        ProcessObject = None
+        ClientModuleAddress = None
         try:
-            ProcessObject = connector.ensure_process()
-            ClientModuleAddress = connector.ensure_module("client.dll")
-            _proc_fail_streak = 0
+            ProcessObject = connector.ensure_process(timeout=0.0)
+            if ProcessObject is not None:
+                ClientModuleAddress = connector.ensure_module(
+                    "client.dll", timeout=0.0)
         except Exception:
-            _proc_fail_streak += 1
             connector.invalidate()
-            # Одиночный сбой чтения процесса - не повод гасить кадр и спать
-            # полсекунды: раньше один промах гасил оверлей (и ESP, и радар -
-            # они рисуются одним кадром) ровно на 0.5 c, отсюда жалоба
-            # "противники пропадают на полсекунды". Гасим только устойчивый
-            # сбой (игра закрыта/перезапускается), а первый - переживаем.
-            if _proc_fail_streak >= 2:
-                # Игра закрыта/перезапускается -> рисовать нечем. Гасим
-                # оверлей пустым кадром, иначе topmost-окно держит последний
-                # кадр на экране (артефакт поверх чужих окон, v8.5).
-                try:
-                    esp.clear_overlay()
-                except Exception:
-                    pass
-                time.sleep(0.5)
-            else:
-                time.sleep(0.01)
+            ProcessObject = None
+            ClientModuleAddress = None
+        if ProcessObject is None or not ClientModuleAddress:
+            # Игра закрыта/перезапускается: живой рендер невозможен.
+            if not _awaiting_game:
+                _awaiting_game = True
+                # В pythonw консоли нет - print_console молча ничего не делает.
+                globals.print_console("[neron_cat] Ожидание запуска CS2...")
+            try:
+                esp.render_preview(local_opts)
+            except Exception:
+                pass
+            time.sleep(0.25)
             continue
+        _awaiting_game = False
+
+        # --- Автофокус CS2 на старте раунда (общий пул) ---
+        # Единственный сигнал - рост C_CSGameRules::m_nRoundStartCount: счётчик растёт ровно в НАЧАЛЕ
+        # ЗАКУПА (проверено round_timing.py: 20:13:10 round 21 freeze=1).
+        try:
+            _phase = game_state.refresh(ProcessObject, ClientModuleAddress,
+                                        globals.GAME_OFFSETS, max_age=0.25)
+            _round = game_state.round_start(ProcessObject, ClientModuleAddress,
+                                            globals.GAME_OFFSETS, max_age=0.25)
+            _live = game_state.in_live_match(_phase)
+            _new_round = (_live and _round is not None
+                          and _last_round is not None and _round != _last_round)
+            _focus_on = bool(local_opts.get("EnableAutoFocusCS", False))
+            # Диагностика (пишется только при включённой галочке и только на
+            # изменениях фазы/раунда): видно, доходят ли сигналы до main.
+            if _focus_on and (_live != _was_live or _round != _last_round):
+                autofocus.log_event(
+                    "pool: phase=%r(%s) round=%r live=%s was_live=%r"
+                    % (_phase, game_state.phase_name(_phase), _round,
+                       _live, _was_live))
+            if _focus_on and _new_round:
+                if autofocus.cs2_focused():
+                    autofocus.log_event("trigger r=%r: CS2 already focused"
+                                        % (_round,))
+                elif autofocus.focus_cs2():
+                    logutil.debug("[main] auto-focus CS2: round {}".format(_round))
+                    autofocus.log_event("trigger r=%r: focus ok" % (_round,))
+                else:
+                    autofocus.log_event("trigger r=%r: focus FAILED" % (_round,))
+            _last_round = _round
+            _was_live = _live
+        except Exception as e:
+            try:
+                autofocus.log_event("block ex: %r" % (e,))
+            except Exception:
+                pass
 
         if not overlay_logged_once:
             logutil.debug("[main] overlay loop entered; Spec List will be drawn from features/esp/static.py.")
@@ -856,9 +961,8 @@ if __name__ == "__main__":
         try:
             if _gc_now - _map_ts >= 5.0:
                 try:
-                    # Аим использует ту же проверку видимости: его заявка не
-                    # должна зависеть от ESP (иначе при выключенном ESP BVH не
-                    # поднимается и проверка аима fail-open).
+                    # Аим использует ту же проверку видимости: его заявка не должна зависеть от ESP (иначе при
+                    # выключенном ESP BVH не поднимается и проверка аима fail-open).
                     try:
                         from features.bvh.map_loader import LOADER as _LD
                         _LD.set_needed(
@@ -869,25 +973,38 @@ if __name__ == "__main__":
                     bvh.ensure_map_loaded()
                 except Exception:
                     pass
-                # Супервизор FOV-воркера: раньше процесс запускался один раз,
-                # и падение в прологе (до цикла с try/except) навсегда
-                # оставляло FOV/NoScope выключенными до перезапуска чита.
+                # Супервизор FOV-воркера: раньше процесс запускался один раз, и падение в прологе (до цикла с
+                # try/except) навсегда оставляло FOV/NoScope выключенными до перезапуска чита.
                 try:
-                    if not FOV_proc.is_alive() and (_gc_now - _fov_restart_ts) >= 3.0:
+                    if FOV_proc.is_alive():
+                        _fov_restart_streak = 0
+                    elif (_fov_restart_streak < 5
+                          and (_gc_now - _fov_restart_ts) >= 3.0):
                         _fov_restart_ts = _gc_now
                         logutil.debug("[main] fov worker died - restarting")
+                        try:
+                            FOV_proc.join(0.0)
+                            FOV_proc.close()
+                        except Exception:
+                            pass
                         FOV_proc = multiprocessing.Process(
                             target=fovchanger.FovChangerThreadFunction,
                             args=(SharedOptions, SharedOffsets,))
                         FOV_proc.daemon = True
                         FOV_proc.start()
+                        _fov_restart_streak += 1
+                        if _fov_restart_streak == 5:
+                            msg = ("[main] fov worker падает повторно - "
+                                   "рестарт остановлен, смотри консоль/оффсеты")
+                            print(msg, flush=True)
+                            try:
+                                globals.print_console(msg)
+                            except Exception:
+                                pass
                 except Exception:
                     pass
-                # Супервизор триггер-воркера: у него не было watchdog'а, и
-                # падение в прологе (подключение к игре, оффсеты) навсегда
-                # оставляло триггер мёртвым до перезапуска чита. Ограничиваем
-                # число рестартов подряд: детерминированное падение иначе
-                # крутило бы процесс каждые 5 с бесконечно.
+                # Супервизор триггер-воркера: у него не было watchdog'а, и падение в прологе (подключение к игре,
+                # оффсеты) навсегда оставляло триггер мёртвым до перезапуска чита.
                 try:
                     if Trigger_proc.is_alive():
                         _trig_restart_streak = 0
@@ -914,6 +1031,52 @@ if __name__ == "__main__":
                                 pass
                 except Exception:
                     pass
+                # Супервизор мониторов (спектаторы + голосования + бомба): при падении процесса
+                # SharedBombState/Runtime.spectators навсегда замирают на значениях прошлого раунда (карточка
+                # врёт…
+                try:
+                    if Monitor_proc.is_alive():
+                        _bomb_restart_streak = 0
+                    elif _bomb_restart_streak < 5:
+                        logutil.debug("[main] monitors died - restarting")
+                        try:
+                            Monitor_proc.join(0.0)
+                            Monitor_proc.close()
+                        except Exception:
+                            pass
+                        # Сброс перед рестартом: не показывать старое, пока новые потоки не вышли на первый тик.
+                        try:
+                            SharedBombState.bombPlanted = False
+                            SharedBombState.bombPlanting = False
+                            SharedBombState.bombTimeLeft = -1.0
+                            SharedBombState.bombTimeTotal = 40.0
+                            SharedBombState.bombBeingDefused = False
+                            SharedBombState.bombDefuseLeft = None
+                            SharedBombState.bombDefuseTotal = None
+                            SharedBombState.bombDefuseImpossible = False
+                            SharedBombState.bombWorkerTs = 0.0
+                            SharedRuntime.spectators = []
+                            SharedRuntime.votes = {}
+                        except Exception:
+                            pass
+                        Monitor_proc = multiprocessing.Process(
+                            target=monitors.MonitorWorker,
+                            args=(SharedOptions, SharedOffsets, SharedRuntime,
+                                  SharedBombState),
+                            name="monitors")
+                        Monitor_proc.daemon = True
+                        Monitor_proc.start()
+                        _bomb_restart_streak += 1
+                        if _bomb_restart_streak == 5:
+                            msg = ("[main] мониторы падают повторно - "
+                                   "рестарт остановлен, смотри консоль/оффсеты")
+                            print(msg, flush=True)
+                            try:
+                                globals.print_console(msg)
+                            except Exception:
+                                pass
+                except Exception:
+                    pass
                 _map_ts = _gc_now
             esp.ESP_Update(ProcessObject, ClientModuleAddress, local_opts, SharedOffsets, SharedBombState, SharedRuntime)
             aimbot_key = int(local_opts.get("AimbotKey", 6) or 0)
@@ -921,9 +1084,8 @@ if __name__ == "__main__":
                 aimbot.Aimbot_Update(ProcessObject, ClientModuleAddress, SharedOffsets, local_opts, SharedRuntime)
             rcs.RecoilControl_Update(ProcessObject, ClientModuleAddress, SharedOffsets, local_opts)
         except Exception as _e:
-            # Не спамим в консоль на каждый кадр: устойчивая ошибка ESP иначе
-            # забьёт вывод сотнями строк в секунду. Строка - не чаще 1 раза в
-            # 2 с, полные детали - в debug (NERON_DEBUG=1).
+            # Не спамим в консоль на каждый кадр: устойчивая ошибка ESP иначе забьёт вывод сотнями строк в
+            # секунду. Строка - не чаще 1 раза в 2 с, полные детали - в debug (NERON_DEBUG=1).
             if _gc_now - _esp_err_ts >= 2.0:
                 _esp_err_ts = _gc_now
                 print("[MAIN] ESP/Aimbot error:", repr(_e), flush=True)
@@ -931,9 +1093,6 @@ if __name__ == "__main__":
             connector.invalidate()
             continue
 
-    # Окно оверлея закрыто (крестик/Alt+F4/штатное закрытие GLFW):
-    # выходим через _clean_exit, а не "просто return". Иначе atexit-порядок
-    # multiprocessing.join-ит не-daemon детей (GUI) и процесс висит вечно,
-    # а FOV/вспышка/glow остаются в игре. End сюда не доходит: exitKey=0
-    # у pyMeow, End обрабатывает SysHotkeyEngine.
+    # Окно оверлея закрыто (крестик/Alt+F4/штатное закрытие GLFW): выходим через _clean_exit, а не
+    # "просто return".
     _clean_exit()

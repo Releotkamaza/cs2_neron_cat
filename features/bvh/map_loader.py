@@ -25,10 +25,10 @@ import time
 import pickle
 import threading
 from array import array
-from typing import List, Optional
+from typing import Optional
 
 from .vpk import VPKFile
-from .bvh import BVH, Triangle
+from .bvh import BVH
 from .math3 import Vec3
 from .parser_vmdl import parse_world_physics
 
@@ -39,13 +39,6 @@ CACHE_VERSION = 6  # v6: сетка extent/512 (было /256) + int-ключи 
                    # МБ RSS (таблица в features/bvh/bvh.py, _CELL_DIVISOR).
                    # Формат payload тот же, но старые кэши несовместимы: в них
                    # tuple-ключи и грубая сетка -> пересобираются.
-
-# Кэши крупнее порога не читаем синхронно в main-потоке: pickle-load даже
-# сжатого файла - секунды, и main.py зовёт load_map раз в 5 c в цикле
-# оверлея. Крупные кэши читает фоновый _build_worker (load_map им пушит
-# сборку), мелкие (обычные карты) - синхронно для мгновенного старта.
-# Порог по размеру файла на диске (ZSTD-сжатого).
-CACHE_SYNC_MAX_BYTES = 40 * 1024 * 1024
 
 # Kэш храним ZSTD-сжатым: построенный grid-BVH (de_inferno ~421 МБ pickle)
 # очень сжимаем (много мелких int-индексов) -> кратно меньше на диске и
@@ -379,7 +372,7 @@ class MapBVHLoader:
     _WORKSHOP_INDEX_TTL = 600.0  # пустой индекс пере-сканируется раз в 10 min
 
     def _csgo_install_roots(self):
-        """Корни установки CS2: Steam-библиотеки (оба layout'а) + InstallPath
+        r"""Корни установки CS2: Steam-библиотеки (оба layout'а) + InstallPath
         из реестра (современный CS2: HKLM\Software\Valve\CS2, обе view'ы)."""
         roots = []
         for lib in self._find_steam_libs():
@@ -641,7 +634,7 @@ class MapBVHLoader:
     def _find_pak01(self):
         for csgo in self._csgo_map_dirs():
             for cand in ("pak01_dir.vpk", "csgo_pak01_dir.vpk",
-                         os.path.join("..\pak01_dir.vpk")):
+                         os.path.join("..", "pak01_dir.vpk")):
                 p = os.path.join(csgo, cand)
                 if os.path.exists(p):
                     return p
@@ -974,7 +967,20 @@ class MapBVHLoader:
         t.start()
 
     def _publish(self, bvh, tris_count, map_name, force):
-        """Атомарно подставить готовый результат (только если сборка ещё наша)."""
+        """Атомарно подставить готовый результат (только если сборка ещё наша).
+
+        Перед публикацией собираем нативный индекс под DLL (CSR + хеш-таблица,
+        ~0.3 с). Это обязательно: `native.trace_hit` работает только по
+        индексу, и без него помощник гранат "пролетал сквозь пол" (в процессе
+        оверлея индекс никто не строил - воркер трекинга живёт отдельным
+        процессом). Сборка идёт в этом же фоновом потоке, не в кадре.
+        """
+        try:
+            from . import native as _native
+            if _native.available():
+                _native.get_index(bvh)
+        except Exception:
+            pass
         with self._lock:
             if self._building_key == (map_name, force):
                 self.bvh = bvh

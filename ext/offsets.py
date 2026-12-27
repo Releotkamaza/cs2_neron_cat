@@ -60,8 +60,31 @@ class Offset:
     # C_CSPlayerPawn::m_angEyeAngles - углы взгляда игрока (pitch,yaw,roll).
     # Нужны радару: стрелка направления взгляда.
     m_angEyeAngles: int = 0
+
+    # m_boneArray удалён: кости = m_modelState + 0x80 (BONE_ARRAY_OFF в esp/core.py).
+    m_hOriginalController: int = 0
+    m_iCompTeammateColor: int = 0
+
+    # Bhop (по образцу VESTA): «стоим на чём-то» и номер игрового тика. m_hGroundEntity - handle
+    # сущности под ногами; 0xFFFFFFFF = в воздухе, нужен на склонах/краях, где m_fFlags…
     m_hGroundEntity: int = 0
     m_flSimulationTime: float = 0.0
+
+    # Верхняя граница entity-листа (offsets.json): по ней ограничивается
+    # скан оружия на земле (features/glow.py).
+    dwGameEntitySystem_highestEntityIndex: int = 0
+
+    # C_CSGameRules::m_gamePhase (client_dll.json): фаза игры для общего
+    # пула features/game_state.py (лобби/матч/конец матча).
+    m_gamePhase: int = 0
+
+    # C_CSGameRules::m_nRoundStartCount (client_dll.json): растёт на каждый старт раунда - сигнал
+    # «раунд начался» для автофокуса CS2.
+    m_nRoundStartCount: int = 0
+
+    # ESP: броня и носитель C4.
+    m_ArmorValue: int = 0
+    dwWeaponC4: int = 0
 
 
 class Client:
@@ -70,8 +93,7 @@ class Client:
         if prefer_local and self._try_load_from_file():
             return
 
-        # 2. Фоллбек: свежий дамп с a2x/cs2-dumper (например, если дамп
-        #    не снялся, потому что игра была закрыта)
+        # 2.
         if self._try_load_from_url():
             return
 
@@ -86,21 +108,56 @@ class Client:
         try:
             self.offsets = self._get_json_from_url(
                 'https://raw.githubusercontent.com/a2x/cs2-dumper/main/output/offsets.json',
-                requests)
+                requests, 'offsets.json')
             self.clientdll = self._get_json_from_url(
                 'https://raw.githubusercontent.com/a2x/cs2-dumper/main/output/client_dll.json',
-                requests)
+                requests, 'client_dll.json')
             self.buttons = self._get_json_from_url(
                 'https://raw.githubusercontent.com/a2x/cs2-dumper/main/output/buttons.json',
-                requests)
+                requests, 'buttons.json')
+            # Сохраняем свежий дамп в output/: иначе схемные модули
+            # (noscopedot, fovchanger, glow, triggerbot, grenade_helper...)
+            # читают client_dll.json с диска и при отсутствии output/ молча
+            # остаются с пустой схемой - точка ноускопа и снятие чёрноты
+            # скопа "умирают", хотя основные оффсеты в памяти есть.
+            self._persist_url_dump((
+                ('offsets.json', self.offsets),
+                ('client_dll.json', self.clientdll),
+                ('buttons.json', self.buttons),
+            ))
             return True
         except Exception as e:
             print(f'[-] Ошибка при получении оффсетов по URL: {e}', flush=True)
             return False
 
-    def _get_json_from_url(self, url, requests):
-        # Таймаут обязателен: без него сетевой подвис вешал старт навсегда
-        return requests.get(url, timeout=10).json()
+    def _persist_url_dump(self, files):
+        """Записать полученный по URL дамп в output/ (атомарно, не роняя
+        запуск при ошибке записи)."""
+        try:
+            base_path = os.path.abspath(
+                os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'output'))
+            os.makedirs(base_path, exist_ok=True)
+            for filename, data in files:
+                path = os.path.join(base_path, filename)
+                tmp = f"{path}.{os.getpid()}.tmp"
+                try:
+                    with open(tmp, 'w', encoding='utf-8') as f:
+                        json.dump(data, f, indent=4, ensure_ascii=False)
+                    os.replace(tmp, path)
+                except Exception:
+                    try:
+                        os.remove(tmp)
+                    except OSError:
+                        pass
+        except Exception:
+            pass
+
+    def _get_json_from_url(self, url, requests, filename="json"):
+        # Таймаут обязателен: без него сетевой подвис вешал старт навсегда. raise_for_status + проверка
+        # структуры: 404/403/rate-limit отдают JSON с ошибкой, и раньше такой ответ принимался…
+        resp = requests.get(url, timeout=10)
+        resp.raise_for_status()
+        return _validate_dump(resp.json(), filename)
 
     def _try_load_from_file(self):
         try:
@@ -118,7 +175,7 @@ class Client:
 
     def _load_json_from_file(self, base_path, filename):
         with open(os.path.join(base_path, filename), 'r', encoding='utf-8') as f:
-            return json.load(f)
+            return _validate_dump(json.load(f), filename)
 
     def offset(self, a):
         return self._get_value_from_dict(self.offsets, ['client.dll', a])
@@ -126,7 +183,7 @@ class Client:
     def get(self, a, b):
         try:
             return self.clientdll["client.dll"]['classes'][a]['fields'][b]
-        except KeyError:
+        except (KeyError, TypeError):
             raise OffsetError(
                 f"Поле {a}.{b} не найдено в client_dll.json - обнови output/ "
                 f"(запусти CS2, потом cs2-dumper -f json в папке чита)"
@@ -140,11 +197,28 @@ class Client:
             for key in keys:
                 data = data[key]
             return data
-        except KeyError:
+        except (KeyError, TypeError):
             raise OffsetError(
                 f"Ключ {' -> '.join(keys)} не найден в offsets.json/buttons.json - "
                 f"обнови output/"
             )
+
+
+def _validate_dump(data, filename):
+    """Проверить, что JSON-дамп - объект с секцией client.dll.
+
+    Битый/пустой, но валидный JSON (например `{}` от оборванного дампера)
+    раньше считался успешной локальной загрузкой - дальше падало без
+    фоллбека на URL. client_dll.json дополнительно обязан иметь classes.
+    """
+    if not isinstance(data, dict):
+        raise ValueError(f"{filename}: ожидался JSON-объект")
+    root = data.get("client.dll")
+    if not isinstance(root, dict):
+        raise ValueError(f"{filename}: нет секции client.dll")
+    if filename == "client_dll.json" and not isinstance(root.get("classes"), dict):
+        raise ValueError(f"{filename}: нет client.dll.classes")
+    return data
 
 
 def _safe_offset(oc: Client, key: str) -> int:
@@ -221,4 +295,10 @@ def get_offsets() -> Offset:
         m_iCompTeammateColor=_safe_schema(oc, "CCSPlayerController", "m_iCompTeammateColor"),
         m_hGroundEntity=_safe_schema(oc, "C_BaseEntity", "m_hGroundEntity"),
         m_flSimulationTime=_safe_schema(oc, "C_BaseEntity", "m_flSimulationTime"),
+        dwGameEntitySystem_highestEntityIndex=_safe_offset(
+            oc, "dwGameEntitySystem_highestEntityIndex"),
+        m_gamePhase=_safe_schema(oc, "C_CSGameRules", "m_gamePhase"),
+        m_nRoundStartCount=_safe_schema(oc, "C_CSGameRules", "m_nRoundStartCount"),
+        m_ArmorValue=_safe_schema(oc, "C_CSPlayerPawn", "m_ArmorValue"),
+        dwWeaponC4=_safe_offset(oc, "dwWeaponC4"),
     )

@@ -14,7 +14,6 @@ from __future__ import annotations
 
 import io
 import os
-import re
 import struct
 from pathlib import Path
 from typing import Dict, List, Optional, Union
@@ -39,11 +38,6 @@ class _RStream:
                 break
             chunks.append(chunk)
         return b"".join(chunks).decode("ascii", "ignore")
-
-
-# Принимается только ASCII-печатаемая часть; битые байты фильтруются, чтобы
-# повреждённая строка в дереве не срывала парсинг всего VPK.
-_NON_PRINTABLE = bytes(b for b in range(256) if not (32 <= b <= 126))
 
 
 def _read_cstring(f) -> str:

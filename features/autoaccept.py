@@ -1,6 +1,4 @@
 import time
-import json
-import os
 import ctypes
 
 import win32gui
@@ -10,6 +8,8 @@ import win32con
 from functions import memfuncs
 from functions import logutil
 from functions.process_watcher import ProcessConnector
+from features import game_state
+from features import autofocus
 
 # --- зоны поиска (доли ширины/высоты окна) ---
 SEARCH_X0, SEARCH_X1 = 0.36, 0.64
@@ -101,48 +101,12 @@ def _dbg(msg):
     logutil.debug(f"[autoaccept] {msg}")
 
 
-# ==================== гейт "в матче" (C_CSGameRules) ====================
-# Павн-гейт (dwLocalPlayerPawn + hp) сломан по построению: после выхода из
-# матча клиент держит "тёплую" сессию, павн читается живым -> гейт держал
-# скан в меню и матч игнорился. GameRules привязан к ЗАГРУЖЕННОЙ карте:
-# в меню/лобби/поиске карты нет -> dwGameRules = 0 или чтение по
-# выгруженному адресу даёт нули (memfuncs v2.1) -> скан жив. GameRules
-# "тёплым" не бывает по построению. Консольного вывода нет: деградация
-# (нет поля в дампе) - только debug-лог, скан ведёт себя как без гейта.
-
-def _resolve_has_match_started():
-    """C_CSGameRules::m_bHasMatchStarted из output/client_dll.json.
-    0 = поля нет (гейт off, тихо)."""
-    try:
-        base = os.path.dirname(os.path.abspath(__file__))
-        repo = os.path.abspath(os.path.join(base, ".."))
-        for c in (os.path.join(repo, "output"), repo, os.path.join(repo, "ext"), base):
-            p = os.path.join(c, "client_dll.json")
-            if not os.path.exists(p):
-                continue
-            with open(p, "r", encoding="utf-8") as f:
-                jd = json.load(f)
-            fields = (jd.get("client.dll", {}).get("classes", {})
-                        .get("C_CSGameRules", {}).get("fields") or {})
-            v = fields.get("m_bHasMatchStarted")
-            return int(v) if v else 0
-    except Exception:
-        pass
-    return 0
+# --- гейт "в матче" (общий пул game phase) ---
+# Старая проверка «матч начался» по отдельному полю C_CSGameRules удалена: она не различала
+# warmup/перерыв/конец матча.
 
 
-def _in_live_match(process, client, off, o_has_started):
-    """True = активный матч (скан глушится). False = меню/поиск/лобби."""
-    try:
-        gr = memfuncs.ProcMemHandler.ReadPointer(process, client + off.dwGameRules)
-        if not gr:
-            return False
-        return bool(memfuncs.ProcMemHandler.ReadBool(process, gr + o_has_started))
-    except Exception:
-        return False
-
-
-# ==================== цвет / геометрия ====================
+# --- цвет / геометрия ---
 
 def _is_green(px):
     r = px & 0xFF
@@ -243,7 +207,7 @@ def _capture_valid(gp, w, h):
     return non_black >= 5
 
 
-# ==================== захват (конвейер v5, reader починен) ====================
+# --- захват (конвейер v5, reader починен) ---
 
 def _make_reader(raw, w, h, top_down):
     # raw - bytes: индексация дает int. create_string_buffer давал бы
@@ -347,11 +311,7 @@ def _capture_gdi(hwnd, mode):
 
 
 def _grab(hwnd):
-    # активное окно -> экран (BitBlt) с фоллбеком на PrintWindow;
-    # фоновое -> ТОЛЬКО PrintWindow. Фоллбек "screen" в фоне убран: BitBlt
-    # экранного DC захватывает ЧУЖОЕ окно поверх игры (анализ и клик по
-    # чужим пикселям). PrintWindow дал чёрный/невалидный кадр в фоне -
-    # честный отказ, ретрай следующим циклом (_SCAN_SLEEP).
+    # активное окно -> экран (BitBlt) с фоллбеком на PrintWindow; фоновое -> ТОЛЬКО PrintWindow.
     fg = win32gui.GetForegroundWindow() == hwnd
     if fg:
         order = ("screen", "window")
@@ -366,30 +326,25 @@ def _grab(hwnd):
     return None
 
 
-# ==================== служебное ====================
+# --- служебное ---
 
 def _force_foreground(hwnd):
-    try:
-        if win32gui.IsIconic(hwnd):
-            win32gui.ShowWindow(hwnd, win32con.SW_RESTORE)
-        win32api.keybd_event(0x12, 0, 0, 0)
-        win32api.keybd_event(0x12, 0, 2, 0)
-        win32gui.SetForegroundWindow(hwnd)
-        for _ in range(20):
-            if win32gui.GetForegroundWindow() == hwnd:
-                return True
-            time.sleep(0.05)
-    except Exception:
-        pass
-    return win32gui.GetForegroundWindow() == hwnd
+    """Перевод окна игры на передний план (общая функция автоприёма и
+    автофокуса, см. features/autofocus.py)."""
+    return autofocus.force_foreground(hwnd)
 
 
 def _real_click(x, y):
     win32api.SetCursorPos((int(x), int(y)))
     time.sleep(0.05)
-    win32api.mouse_event(win32con.MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0)
-    time.sleep(0.03)
-    win32api.mouse_event(win32con.MOUSEEVENTF_LEFTUP, 0, 0, 0, 0)
+    down = False
+    try:
+        win32api.mouse_event(win32con.MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0)
+        down = True
+        time.sleep(0.03)
+    finally:
+        if down:
+            win32api.mouse_event(win32con.MOUSEEVENTF_LEFTUP, 0, 0, 0, 0)
 
 
 def _is_in_match(process, client, off):
@@ -399,9 +354,7 @@ def _is_in_match(process, client, off):
         lp = memfuncs.ProcMemHandler.ReadPointer(process, client + off.dwLocalPlayerPawn)
         if not lp:
             return False
-        # memfuncs v2.1: сбой RPM -> 0 без исключения. Здоровье должно быть
-        # > 0: переходное состояние (павн жив, страница не читается) раньше
-        # классифицировалось как "в матче" и пропускло скан.
+        # memfuncs v2.1: сбой RPM -> 0 без исключения.
         hp = memfuncs.ProcMemHandler.ReadInt(process, lp + off.m_iHealth)
         return hp > 0
     except Exception:
@@ -422,17 +375,17 @@ def AutoAcceptThreadFunction(Options, Offsets):
     except Exception:
         pass
 
-    # --- Резолв гейта: dataclass dwGameRules + дамп C_CSGameRules ---
-    o_gamerules = 0
+    # --- Гейт матча: общий пул game phase (features/game_state.py) ---
+    # Отдельного поля-«начала матча» больше нет: фаза читается из
+    # C_CSGameRules::m_gamePhase через пул (offsets.json + client_dll.json).
     try:
-        o_gamerules = int(getattr(Offsets.offset, "dwGameRules", 0) or 0)
+        _has_phase = bool(int(getattr(Offsets.offset, "m_gamePhase", 0) or 0))
     except Exception:
-        o_gamerules = 0
-    o_has_started = _resolve_has_match_started()
-    gate_on = bool(o_gamerules and o_has_started)
-    if not gate_on:
+        _has_phase = False
+    if not _has_phase:
         # Без консольного вывода: деградация видна только в debug-логе.
-        _dbg("гейт матча off: нет dwGameRules/m_bHasMatchStarted - скан всегда активен")
+        _dbg("гейт фазы off: нет m_gamePhase в дампе - скан всегда активен")
+    last_phase = object()
 
     connector = ProcessConnector("cs2.exe", modules=["client.dll"])
     last_state = None
@@ -449,20 +402,25 @@ def AutoAcceptThreadFunction(Options, Offsets):
                 time.sleep(_IDLE_SLEEP)
                 continue
 
-            hwnd = win32gui.FindWindow(None, "Counter-Strike 2") or \
-                   win32gui.FindWindow("SDL_app", None)
+            hwnd = autofocus.find_cs2_window()
             if not hwnd:
                 last_state = None
                 time.sleep(_IDLE_SLEEP)
                 continue
 
-            # Гейт матча: активный матч (карта загружена) -> скан спит.
-            # В меню/поиске/лобби карты нет -> скан жив (ре-кью работает).
-            if gate_on:
+            # Гейт живой игры: идёт раунд/перерыв (фазы 2-3) -> скан спит. В меню/поиске/лобби/preGame (и
+            # когда фаза недоступна) скан жив: окно приёма матча появляется именно там.
+            if _has_phase:
                 try:
                     process = connector.ensure_process()
                     client = connector.ensure_module("client.dll")
-                    if _in_live_match(process, client, Offsets.offset, o_has_started):
+                    phase = game_state.refresh(process, client, Offsets.offset,
+                                               max_age=0.25)
+                    if phase != last_phase:
+                        _dbg("game phase: {} ({})".format(
+                            game_state.phase_name(phase), phase))
+                        last_phase = phase
+                    if game_state.in_live_match(phase):
                         time.sleep(_IN_MATCH_SLEEP)
                         continue
                 except Exception:
@@ -502,13 +460,8 @@ def AutoAcceptThreadFunction(Options, Offsets):
             fail_streak = 0
             gp, w, h = cap
 
-            # Приоритет КНОПКИ. Пока кнопка на экране - мы НЕ приняли,
-            # сколько бы 'кубов' ни нашлось: это может быть зелёный ФОН
-            # за попапом (мох/трава проходят _is_green). Прежний порядок
-            # (accepted-state первым) глотал матч: ложные кубы от фона ->
-            # кулдаун 10с -> фон не меняется -> цикл кулдаунов до конца
-            # окна приёма. Проявлялось как "иногда игнорит в тех же
-            # условиях": фон зависит от карты/спавна/освещения.
+            # Приоритет КНОПКИ. Пока кнопка на экране - мы НЕ приняли, сколько бы 'кубов' ни нашлось: это
+            # может быть зелёный ФОН за попапом (мох/трава проходят _is_green).
             center = _find_button(gp, w, h)
             if center is None:
                 rows, detail = _accepted_rows(gp, w, h)

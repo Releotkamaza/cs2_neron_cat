@@ -1,9 +1,8 @@
-import json
-import os
 import time
 
 from functions import memfuncs
 from functions import calculations
+from features import game_state
 from features import noscopedot
 
 try:
@@ -25,19 +24,12 @@ STYLE_TSHAPE = "T-образный"
 # Цвет обводки и её паддинг (дизайн-константы, не оффсеты)
 OUTLINE_COLOR = "#000000"
 
-# Кэш ЖИВОГО состояния (павн/зум/живь/лобби). Читалось каждый кадр:
-# ~8 чтений памяти на КАДР (~2000/с) ради почти неизменных данных.
-# TTL 40 мс - задержка незаметна.
+# Кэш ЖИВОГО состояния (павн/зум/живь/лобби). Читалось каждый кадр: ~8 чтений памяти на КАДР
+# (~2000/с) ради почти неизменных данных.
 LIVE_TTL = 0.04
 _live_cache = {"ts": 0.0, "lp": 0, "lobby": False, "zoomed": False,
                "alive": False}
-# Оффсет m_bHasMatchStarted из client_dll.json: резолвится один раз
-# (файл 200+ КБ, разбор ~1.5 мс - нельзя делать 25 раз в секунду).
-_has_started_off = None
 OUTLINE_PAD = 1
-
-# Игровая константа (канон fovchanger.SCOPE_FOV_MAX): FOV ниже - зум.
-ZOOM_FOV_MAX = 89
 
 # Рейтлимит печати ошибок: новая фича до подтверждения НЕ глушится
 # глухим except, но и не спамит консоль 240 раз/сек.
@@ -99,79 +91,38 @@ def _fade(pme, hexstr, op01):
     return c
 
 
-def _in_lobby_or_not_live(proc, client, off):
-    """Возвращает True если НЕ в активном матче (лобби/меню/поиск)"""
+def _in_lobby(proc, client, off):
+    """True = лобби/меню/поиск (общий пул features/game_state.py).
+
+    Раньше здесь было независимое чтение m_bHasMatchStarted, из-за чего
+    "лобби" для прицела расходилось с автоприёмом/автофокусом. Теперь
+    единственный источник - m_gamePhase (None/0 = вне матча). Нет
+    оффсетов/сбой чтения -> не блокируем (fail-open, как раньше)."""
     try:
-        # читаем m_bHasMatchStarted из схемы как в autoaccept
-        o_has_started = _resolve_has_match_started()
-        if not o_has_started or not getattr(off, 'dwGameRules', 0):
-            return False  # не можем определить - не блокируем
-        try:
-            gr = memfuncs.ProcMemHandler.ReadPointer(proc, client + off.dwGameRules)
-            if not gr:
-                return True  # нет правил - вероятно лобби
-            started = bool(memfuncs.ProcMemHandler.ReadBool(proc, gr + o_has_started))
-            return not started
-        except:
-            return False
-    except:
+        phase = game_state.refresh(proc, client, off, max_age=LIVE_TTL)
+        return game_state.in_lobby(phase)
+    except Exception:
         return False
 
 
-def _resolve_has_match_started():
-    """Оффсет m_bHasMatchStarted. Файл client_dll.json - 200+ КБ и разбор
-    стоит ~1.5 мс; раньше он парсился заново на каждом обновлении живого
-    кэша (25 раз/с) прямо в кадровом потоке - заметные спайки. Кэшируем
-    навсегда: дамп меняется только перезапуском чита."""
-    global _has_started_off
-    if _has_started_off is not None:
-        return _has_started_off
+def _is_zoomed(proc, client_base, lp, o, Options=None):
+    """В прицеле? Единый эталон - noscopedot._in_scope: первичный признак
+    m_zoomLevel снайперки (1/2), FOV/m_bIsScoped - только фоллбэк.
+    Раньше здесь был FOV-первичный признак (зеркало старой логики точки):
+    FOV пишем МЫ САМИ (снятие чёрноты скопа, FovChanger), поэтому в режиме
+    "обычный FOV при скопе" он врал и крест рисовался в прицеле."""
+    widx, zl = -1, -1
     try:
-        base = os.path.dirname(os.path.abspath(__file__))
-        repo = os.path.abspath(os.path.join(base, ".."))
-        for c in (os.path.join(repo, "output"), repo, os.path.join(repo, "ext"), base):
-            p = os.path.join(c, "client_dll.json")
-            if os.path.exists(p):
-                try:
-                    with open(p, "r", encoding="utf-8") as f:
-                        jd = json.load(f)
-                    fields = (jd.get("client.dll", {}).get("classes", {})
-                              .get("C_CSGameRules", {}).get("fields") or {})
-                    v = fields.get("m_bHasMatchStarted")
-                    off = int(v) if v else 0
-                    if off:
-                        _has_started_off = off
-                    return off
-                except:
-                    pass
-    except:
-        pass
-    return 0
-
-
-def _is_zoomed(proc, lp, o):
-    """Зум: m_bIsScoped ИЛИ 0<FOV<89. Логика зеркальна noscopedot.draw
-    (fovchanger пишет m_bIsScoped=0 в зуме при 'Убрать чёрный скоуп',
-    FOV-чек обязателен). При изменении там - синхронизировать здесь."""
-    try:
-        if hasattr(o, 'm_bIsScoped') and getattr(o, 'm_bIsScoped'):
-            try:
-                if memfuncs.ProcMemHandler.ReadInt(proc, lp + o.m_bIsScoped) == 1:
-                    return True
-            except Exception:
-                pass
-    except:
-        pass
-    try:
-        if hasattr(o, 'm_pCameraServices') and hasattr(o, 'm_iFOV'):
-            cam = memfuncs.ProcMemHandler.ReadPointer(proc, lp + o.m_pCameraServices)
-            if cam:
-                cf = memfuncs.ProcMemHandler.ReadInt(proc, cam + o.m_iFOV)
-                if 0 < cf < ZOOM_FOV_MAX:
-                    return True
+        res = noscopedot._weapon_index(
+            proc, client_base, lp, o, noscopedot._get_schema())
+        if res is not None:
+            widx, zl = res[0], res[1]
     except Exception:
-        pass
-    return False
+        widx, zl = -1, -1
+    try:
+        return noscopedot._in_scope(proc, lp, o, widx, zl, Options)
+    except Exception:
+        return False
 
 
 def _alive(proc, lp, o):
@@ -180,14 +131,14 @@ def _alive(proc, lp, o):
         if hasattr(o, 'm_lifeState') and getattr(o, 'm_lifeState'):
             try:
                 return int(memfuncs.ProcMemHandler.ReadBytes(proc, lp + o.m_lifeState, 1)[0]) == 0
-            except:
+            except Exception:
                 pass
         # fallback: health > 0
         if hasattr(o, 'm_iHealth') and getattr(o, 'm_iHealth'):
             try:
                 hp = memfuncs.ProcMemHandler.ReadInt(proc, lp + o.m_iHealth)
                 return hp > 0
-            except:
+            except Exception:
                 pass
     except Exception:
         pass
@@ -266,11 +217,15 @@ def refresh_flags(cfg, Options):
     return cfg
 
 
-def draw_cfg(pme, processHandle, clientBaseAddress, Offsets, cfg):
+def draw_cfg(pme, processHandle, clientBaseAddress, Offsets, cfg,
+             Options=None):
     """Рисование кастомного прицела по КЭШИРОВАННОЙ геометрии (cfg).
     Живые гейты (зум/жив/активное оружие) проверяются здесь каждый кадр:
     это игровое состояние, а не настройки - прицел обязан исчезать сразу
-    при входе в зум. Выключен -> нулевая цена (один выход)."""
+    при входе в зум. Выключен -> нулевая цена (один выход).
+
+    Options (необязательно): флаг NoScopeWideZoom - режим "обычный FOV при
+    скопе". Там игрок В ПРИЦЕЛЕ, а обычные признаки зума молчат."""
     global _err_last
     try:
         if not cfg.get("enabled"):
@@ -291,11 +246,13 @@ def draw_cfg(pme, processHandle, clientBaseAddress, Offsets, cfg):
             c["lp"] = _lp
             _lobby = False
             try:
-                _lobby = bool(_in_lobby_or_not_live(processHandle, clientBaseAddress, Offsets))
+                _lobby = bool(_in_lobby(processHandle, clientBaseAddress, o))
             except Exception:
                 _lobby = False
             c["lobby"] = _lobby
-            c["zoomed"] = _is_zoomed(processHandle, _lp, o) if _lp else False
+            c["zoomed"] = (_is_zoomed(processHandle, clientBaseAddress, _lp, o,
+                                      Options)
+                           if _lp else False)
             c["alive"] = _alive(processHandle, _lp, o) if _lp else False
         lp = c["lp"]
         if not lp:
@@ -304,6 +261,14 @@ def draw_cfg(pme, processHandle, clientBaseAddress, Offsets, cfg):
         if c["lobby"]:
             return
         zoomed = c["zoomed"]
+        # Режим "обычный FOV при скопе": в прицеле, но признаки зума молчат.
+        # Прицел в зуме не рисуется - тот же гейт, что у m_zoomLevel.
+        if not zoomed and Options is not None:
+            try:
+                if bool(Options.get("NoScopeWideZoom", False)):
+                    zoomed = True
+            except Exception:
+                pass
         if zoomed and c["alive"]:
             return
 
@@ -329,4 +294,5 @@ def update(processHandle, clientBaseAddress, Offsets, Options, pme):
     """Обратная совместимость: полное чтение настроек + рисование за кадр.
     Рендер-цикл больше не вызывает (статичный слой кэширует через
     build_cfg/refresh_flags/draw_cfg); сохранено для внешних вызовов."""
-    draw_cfg(pme, processHandle, clientBaseAddress, Offsets, build_cfg(Options))
+    draw_cfg(pme, processHandle, clientBaseAddress, Offsets,
+             build_cfg(Options), Options)

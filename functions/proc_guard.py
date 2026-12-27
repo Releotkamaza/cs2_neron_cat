@@ -75,6 +75,8 @@ def install_kill_on_close_job():
     global _job_handle, _last_error
     if _job_handle:
         return True
+    k32 = None
+    job = None
     try:
         k32 = ctypes.WinDLL("kernel32", use_last_error=True)
         k32.CreateJobObjectW.restype = wintypes.HANDLE
@@ -107,6 +109,11 @@ def install_kill_on_close_job():
         _job_handle = job
         return True
     except Exception as e:                     # noqa: BLE001 - не валим запуск
+        if job and k32 is not None:
+            try:
+                k32.CloseHandle(job)
+            except Exception:
+                pass
         _last_error = repr(e)
         return False
 

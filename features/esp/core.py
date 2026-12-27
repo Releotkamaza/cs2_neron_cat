@@ -2,19 +2,29 @@ from ext.datatypes import *
 from functions import memfuncs
 from functions import calculations
 from functions import logutil
+from functions import esp_layout as _esp_layout
+from functions import esp_palette as _esp_palette
 import globals
 import pyMeow as pme
 from features import nosmoke as _ns_mod
 from features import noscopedot
+try:
+    from features import playercolor as _playercolor
+except Exception:
+    _playercolor = None
 from . import static as static_layer   # v5.9: статичный слой (зрители, прицел)
 from .draw import (draw_box, draw_skeleton, draw_distance, draw_health_text,
-                   draw_name, draw_health_bar, draw_weapon,
-                   draw_bomb_status_card, draw_shadowed_label,
+                   draw_armor_text, draw_ammo_text,
+                   draw_name, draw_health_bar_rect,
+                   draw_stat_bar_rect,
+                   draw_weapon, draw_weapon_icon, draw_scoped_icon,
+                   WEAPON_ICON_HEIGHT,
+                   draw_bomb_status_card,
                    draw_panel_text)
 from .colors import resolve_color, health_color_hex
 from .visibility import (touch_visible_hold, visible_hold_active,
                         angle_to_point, get_visibility, smoke_blocks,
-                        VIEW_SKIP_DEG)
+                        get_visibility_batch, VIEW_SKIP_DEG)
 import threading
 import time
 import struct
@@ -59,8 +69,10 @@ def _health_col(hp):
 CachedEntity = namedtuple('CachedEntity',
                           ['team', 'is_enemy', 'health', 'origin', 'head', 'bones',
                            'pelvis', 'name', 'visible', 'dist', 'weapon',
-                           'pawn', 'scene_node', 'yaw', 'pcolor', 'bone_vis'],
-                          defaults=(0.0, -1, None))
+                           'pawn', 'scene_node', 'yaw', 'pcolor', 'bone_vis',
+                           'armor', 'ammo_clip', 'ammo_max', 'ammo_reserve',
+                           'has_bomb', 'is_scoped'],
+                          defaults=(0.0, -1, None, 0, -1, 0, 0, False, False))
 # pcolor - индекс "цвета игрока" в игре (0..4, -1 = нет):
 # CCSPlayerController::m_iCompTeammateColor. Радар красит игрока этим
 # цветом (см. features/playercolor.py).
@@ -72,6 +84,7 @@ CachedEntity = namedtuple('CachedEntity',
 ENT_BUCKET_STEP = 0x8      # шаг бакетов entity list
 ENT_IDENTITY = 0x10        # смещение CEntityIdentity в слоте
 ENT_STRIDE = 112           # stride слота (контроллеры и павны)
+ENT_DESIGNER_NAME = 0x20   # CEntityIdentity.m_designerName (имя класса, C-строка)
 HANDLE_SER_MASK = 0x7FFF   # серийно-индексные биты handle
 HANDLE_IDX_MASK = 0x1FF    # индекс внутри бакета
 BONE_STRIDE = 32           # размер записи кости в boneMatrix
@@ -136,6 +149,14 @@ _ELLIPSE_UNIT = [
     (_m.cos(2.0 * _m.pi * k / _ELLIPSE_STEPS), _m.sin(2.0 * _m.pi * k / _ELLIPSE_STEPS))
     for k in range(_ELLIPSE_STEPS)
 ]
+# Единичная окружность 64 сегментов для колец NoScope/FOV аима: раньше
+# 64 cos/sin пересчитывались в каждом кадре для каждого кольца.
+_CIRCLE_SEGMENTS_64 = 64
+_CIRCLE_UNIT_64 = [
+    (_m.cos(2.0 * _m.pi * k / _CIRCLE_SEGMENTS_64),
+     _m.sin(2.0 * _m.pi * k / _CIRCLE_SEGMENTS_64))
+    for k in range(_CIRCLE_SEGMENTS_64)
+]
 
 boneConnections = [
     ('neck', 'head'),
@@ -180,10 +201,13 @@ def _head_from(eye_l, eye_r, neck, fallback):
     return Vector3(0.0, 0.0, 0.0)
 
 
-def _read_bones_bulk(processHandle, bone_matrix):
+def _read_bones_bulk(processHandle, bone_matrix, want_bones=True):
     """Атомарный слепок костей: ОДНО чтение BONE_SPAN*32 байт вместо ~21
     ReadVec. Кость 0 (таз) возвращается третьим значением - крепление
-    трейсеров, нужна даже при выключенном скелете."""
+    трейсеров, нужна даже при выключенном скелете.
+
+    want_bones=False - словарь костей не распаковывается (нужны только
+    голова и таз): 15 Vector3 + dict на цель на скан не создаются."""
     span = BONE_SPAN * BONE_STRIDE
     try:
         buf = memfuncs.ProcMemHandler.ReadBytes(processHandle, bone_matrix, span)
@@ -202,6 +226,8 @@ def _read_bones_bulk(processHandle, bone_matrix):
     fb = bone(BONE_HEAD_FALLBACK)
     head = _head_from(eye_l, eye_r, neck, fb)
     pelvis = bone(TRACER_BONE_INDEX)
+    if not want_bones:
+        return head, None, pelvis
     bones = {}
     for bname, bidx in PLAYER_BONES.items():
         if bname == "eye_L" or bname == "eye_R":
@@ -214,15 +240,22 @@ def _read_bones_bulk(processHandle, bone_matrix):
     return head, bones, pelvis
 
 
-def _filter_skeleton(bones, origin, head):
+def _filter_skeleton(bones, origin, head, shift=None):
     """Отсев мусорных костей (далеко от origin - разъехавшаяся анимация)
-    + подмена head. >= 2 валидных костей, иначе None."""
+    + подмена head. >= 2 валидных костей, иначе None.
+    bones/head могут быть сырыми (без сдвига сглаживания), origin - уже
+    сдвинутым: тогда shift - тот самый сдвиг (сравниваем в одной системе)."""
     if not bones:
         return None
+    if shift is not None:
+        sx, sy, sz = shift.x, shift.y, shift.z
+    else:
+        sx = sy = sz = 0.0
+    ox, oy, oz = origin.x, origin.y, origin.z
     filtered = {}
     for bname, wp in bones.items():
-        if (abs(wp.x - origin.x) > 200 or abs(wp.y - origin.y) > 200
-                or abs(wp.z - origin.z) > 200):
+        if (abs(wp.x + sx - ox) > 200 or abs(wp.y + sy - oy) > 200
+                or abs(wp.z + sz - oz) > 200):
             continue
         filtered[bname] = wp
     if len(filtered) >= 2:
@@ -370,17 +403,23 @@ _diag_cfg = {
     "pos_y": 33,
     "scale": 100,
     "graph_sec": 8,
-    "bg_alpha": 55,
+    "bg_alpha": 92,
     "text_alpha": 100,
 }
 
 
 def _diag_read_cfg(Options):
-    """Настройки панели из Options (вызывается раз в кадр, это просто dict)."""
+    """Настройки панели из Options (вызывается раз в кадр, это просто dict).
+    Скрытая панель (дефолт) читает только OverlayDiagVisible - остальные
+    10 ключей пересобираются лишь когда панель реально показана."""
     global _diag_cfg
     try:
+        if not bool(Options.get("OverlayDiagVisible", False)):
+            if _diag_cfg.get("visible"):
+                _diag_cfg["visible"] = False
+            return
         _diag_cfg = {
-            "visible": bool(Options.get("OverlayDiagVisible", False)),
+            "visible": True,
             "show_fps": bool(Options.get("OverlayDiagShowFps", True)),
             "show_timings": bool(Options.get("OverlayDiagShowTimings", True)),
             "show_graph": bool(Options.get("OverlayDiagShowGraph", True)),
@@ -388,8 +427,10 @@ def _diag_read_cfg(Options):
             "pos_y": int(Options.get("OverlayDiagPosY", 33) or 0),
             "scale": int(Options.get("OverlayDiagScale", 100) or 100),
             "graph_sec": int(Options.get("OverlayDiagGraphSec", 8) or 8),
-            "bg_alpha": int(Options.get("OverlayDiagBgOpacity", 55) or 0),
-            "text_alpha": int(Options.get("OverlayDiagTextOpacity", 100) or 0),
+            "bg_alpha": int(Options.get("OverlayBgOpacity",
+                                        Options.get("OverlayDiagBgOpacity", 92)) or 0),
+            "text_alpha": int(Options.get("OverlayTextOpacity",
+                                          Options.get("OverlayDiagTextOpacity", 100)) or 0),
         }
     except Exception:
         pass
@@ -402,9 +443,9 @@ def _draw_diag():
     global _diag_fps, _diag_period, _diag_worst, _diag_code, _diag_pres
     global _diag_hist, _diag_hist_ts
     try:
-        now = time.perf_counter()
         if not _diag_cfg.get("visible"):
             return
+        now = time.perf_counter()
 
         # Средние за окно ~1 с: fps, период кадра, наш код, ожидание.
         if _diag_t0 <= 0.0:
@@ -531,55 +572,50 @@ def _shift_pt(pt, shift):
     return pt + shift
 
 
-def _shift_bones(bones, shift):
-    if not bones or shift is None:
-        return bones
-    return {k: v + shift for k, v in bones.items()}
-
-
 def _fresh_draw_data(processHandle, ent, o, want_bones):
     """Свежие origin/кости ПРЯМО в кадре рендера. origin читается КАЖДЫЙ
     кадр (одно дешёвое чтение, кэш ему только мешал бы), дорогие кости -
     по TTL-кэшу (рендер не чаще игры перечитывает анимацию). Сбой
     чтения -> None-поля: рисуем по снапшоту, энтити не мигает.
-    want_bones=False - только origin (кости не рисуем)."""
-    now = time.time()
+    want_bones=False - только origin (кости не рисуем).
+    Возвращает (origin, head, bones, pelvis, shift): origin уже сдвинут,
+    head/bones/pelvis - СЫРЫЕ (shift применяется при проекции, без копий
+    dict/Vector3 на каждом кадре)."""
+    now = time.monotonic()
     origin = _read_origin(processHandle, ent.pawn, ent.scene_node, o)
     if origin is None:
-        return None, None, None, None
+        return None, None, None, None, None
     raw_origin = origin
     # Сглаживание ступенек тика 64 Гц + подтяжка по скорости (lead).
     shift = _smooth_shift(ent.pawn, origin, now)
     origin = _shift_pt(origin, shift)
     if not want_bones or not ent.scene_node:
-        return origin, None, None, None
+        return origin, None, None, None, None
     cached = _fresh_cache.get(ent.pawn)
     if cached is not None:
         c_origin, c_head, c_bones, c_pelvis, ts = cached
         if now - ts < FRESH_TTL_SEC:
-            # origin свежий из только что прочитанного (со сдвигом),
-            # кости из кэша сырые - сдвигаем и их тоже (тот же shift).
-            return origin, _shift_pt(c_head, shift), _shift_bones(c_bones, shift), _shift_pt(c_pelvis, shift)
+            return origin, c_head, c_bones, c_pelvis, shift
     try:
         bm = memfuncs.ProcMemHandler.ReadPointer(
             processHandle, ent.scene_node + o.m_modelState + BONE_ARRAY_OFF)
         if not bm:
-            return origin, None, None, None
+            return origin, None, None, None, None
         head, bones, pelvis = _read_bones_bulk(processHandle, bm)
         if len(_fresh_cache) > 128:
             _fresh_cache.clear()
         # Кэш храним СЫРЫМ (без сдвига): сдвиг зависит от текущей скорости
         # кадра, а не от момента чтения костей.
         _fresh_cache[ent.pawn] = (raw_origin, head, bones, pelvis, now)
-        head = _shift_pt(head, shift)
-        pelvis = _shift_pt(pelvis, shift)
-        bones = _shift_bones(bones, shift)
-        return origin, head, bones, pelvis
+        return origin, head, bones, pelvis, shift
     except Exception:
-        return origin, None, None, None
+        return origin, None, None, None, None
 
 _last_focus_check = 0.0
 _last_focus_result = False
+# Вид фокуса на момент последней проверки: "gui" | "cs2" | None.
+# Нужен ESP_Update: при фокусе на окне настроек рисуется предпоказ.
+_last_focus_kind = None
 # Сколько подряд неудачных проверок фокуса нужно, чтобы погасить оверлей.
 # 3 x 0.2 c = ~0.6 c: короткий блип фокуса переживаем (иначе ESP и радар
 # "пропадают на полсекунды"), alt-tab всё равно гасит кадр.
@@ -598,10 +634,17 @@ _read_stat_prev = 0
 _LIVE_TTL = 0.04          # TTL кэша живого состояния (павн/зум/оружие)
 _ns_live_cache = {"ts": 0.0, "lp": 0, "zoomed": False, "widx": None}
 
-# 50 мс (~7 кадров при 144 fps) вместо 10 мс: радар обновляется плавно,
-# но чтения памяти для позиции/ява — в ~7 раз реже.
-_RADAR_POS_TTL = 0.050
+# 8 мс: позиция/угол взгляда читаются ~с частотой кадров (при 144 fps раз
+# в 1-2 кадра). Было 50 мс (20 Гц) - стрелка и вращение карты на повороте
+# мышки заметно "ступенились" (радар ощущался как 20-40 FPS), хотя рендер
+# шёл на полной частоте.
+_RADAR_POS_TTL = 0.008
 _radar_pos_cache = {"ts": 0.0, "origin": None, "yaw": 0.0}
+
+# Свежесть воркера бомбы: бомба умирает редко, а читать Manager-proxy каждый
+# кадр (IPC) незачем - кэшируем проверку на 0.25 с при пороге 2 с.
+_BOMB_FRESH_TTL = 0.25
+_bomb_fresh_cache = {"ts": 0.0, "fresh": False}
 
 # ===================== ESP-LAG-DBG START =====================
 # ВРЕМЕННАЯ отладка лагов ESP. Влияет только на время (perf_counter) и на
@@ -617,14 +660,22 @@ _ESP_DBG = {
     "lock_sum": 0.0, "lock_max": 0.0,
 }
 _esp_dbg_snapshot_mono = 0.0     # ESP-LAG-DBG: когда снапшот опубликован
+# Отладка выключена по умолчанию (perf_counter/dict-секции/лог каждый кадр
+# стоили заметно на ровном месте). Включается переменной окружения.
+_ESP_DBG_ON = os.environ.get("NERON_ESP_DBG", "").strip().lower() not in (
+    "", "0", "false", "no", "off")
 
 
 def _esp_dbg_t():
+    if not _ESP_DBG_ON:
+        return 0.0
     return time.perf_counter()   # ESP-LAG-DBG
 
 
 def _esp_dbg_section(name, t_start):
     # ESP-LAG-DBG: накопить длительность секции кадра (мс)
+    if not _ESP_DBG_ON:
+        return
     try:
         ms = (time.perf_counter() - t_start) * 1000.0
     except Exception:
@@ -637,6 +688,8 @@ def _esp_dbg_section(name, t_start):
 
 def _esp_dbg_after_lock(t_lock):
     # ESP-LAG-DBG: ожидание лока + возраст снапшота на начало кадра
+    if not _ESP_DBG_ON:
+        return
     try:
         now_pc = time.perf_counter()
         d = _ESP_DBG
@@ -656,6 +709,8 @@ def _esp_dbg_after_lock(t_lock):
 
 def _esp_dbg_scan(t_scan):
     # ESP-LAG-DBG: длительность скана и пауза между публикациями снапшота
+    if not _ESP_DBG_ON:
+        return
     try:
         now_pc = time.perf_counter()
         ms = (now_pc - t_scan) * 1000.0
@@ -676,6 +731,8 @@ def _esp_dbg_scan(t_scan):
 
 def _esp_dbg_frame_end(t_frame0, t_end0):
     # ESP-LAG-DBG: конец кадра - секция end, итог кадра, сброс окна в лог
+    if not _ESP_DBG_ON:
+        return
     try:
         _esp_dbg_section("end", t_end0)
         _esp_dbg_frame((time.perf_counter() - t_frame0) * 1000.0)
@@ -686,6 +743,8 @@ def _esp_dbg_frame_end(t_frame0, t_end0):
 
 def _esp_dbg_frame(ms):
     # ESP-LAG-DBG: накопить длительность кадра (мс)
+    if not _ESP_DBG_ON:
+        return
     d = _ESP_DBG
     d["frames"] += 1
     d["frame_sum"] += ms
@@ -695,6 +754,8 @@ def _esp_dbg_frame(ms):
 
 def _esp_dbg_flush(now):
     # ESP-LAG-DBG: раз в 2 с сбросить окно замера в esp_lag.log
+    if not _ESP_DBG_ON:
+        return
     d = _ESP_DBG
     if d["window_start"] == 0.0:
         d["window_start"] = now
@@ -790,6 +851,10 @@ def _neron_has_focus():
     ДРУГОЕ приложение -> False, оверлей гасится пустым кадром (см.
     clear_overlay) - следов прошлого кадра на экране не остаётся.
 
+    v8.7: результат проверки сохраняется ещё и по ВИДУ фокуса
+    (_last_focus_kind: "gui"/"cs2"/None) - по нему ESP_Update выбирает
+    живой рендер или предпоказ (см. render_preview).
+
     Порядок проверок важен: сначала окно настроек, потом CS2 ПО ЗАГОЛОВКУ
     (дёшево, без OpenProcess), и только потом по имени exe. Раньше exe
     проверялся первым, и если CS2 запущен с повышенными правами, то
@@ -805,12 +870,14 @@ def _neron_has_focus():
     проверок (~0.6 c): короткий блип переживаем, alt-tab по-прежнему гасит.
     """
     global _last_focus_check, _last_focus_result, _focus_strikes
-    now = time.time()
+    global _last_focus_kind
+    now = time.monotonic()
     if now - _last_focus_check < 0.2:
         return _last_focus_result
     _last_focus_check = now
-    raw = _focus_raw()
-    if raw:
+    kind = _focus_kind()
+    _last_focus_kind = kind
+    if kind:
         _focus_strikes = 0
         _last_focus_result = True
         return True
@@ -823,16 +890,30 @@ def _neron_has_focus():
     return False
 
 
-def _focus_raw():
-    """Фактическая проверка фокуса без сглаживания (см. _neron_has_focus)."""
+def _focus_mode():
+    """Текущий вид фокуса: "gui" | "cs2" | None (см. _neron_has_focus).
+
+    None при потере фокуса, а также на коротком блипе (когда _neron_has_focus
+    держит последний кадр, но вид фокуса уже неизвестен)."""
+    if not _last_focus_result:
+        return None
+    return _last_focus_kind
+
+
+def _focus_kind():
+    """Кто в фокусе: "gui" (окно NERON), "cs2" или None. Без сглаживания.
+
+    Разделение нужно предпоказу оверлея: при фокусе на окне настроек
+    панели рисуются ПЛЕЙСХОЛДЕРАМИ (живой памяти может вообще не быть -
+    игра закрыта), при фокусе на CS2 - живыми данными."""
     try:
         hwnd = win32gui.GetForegroundWindow()
         if not hwnd:
-            return False
+            return None
         # Окно настроек чита? Сверяем заголовок (как static._gui_is_visible).
         try:
             if (win32gui.GetWindowText(hwnd) or "").strip() == _GUI_WINDOW_TITLE:
-                return True
+                return "gui"
         except Exception:
             pass
         # CS2 по заголовку: работает всегда, даже если процесс CS2 запущен
@@ -842,23 +923,23 @@ def _focus_raw():
         except Exception:
             title = ""
         if "counter-strike" in title:
-            return True
+            return "cs2"
         # Запасной путь - по имени exe.
         try:
             _, pid = win32process.GetWindowThreadProcessId(hwnd)
             h = win32api.OpenProcess(win32con.PROCESS_QUERY_INFORMATION | win32con.PROCESS_VM_READ, False, pid)
             try:
                 exe = win32process.GetModuleFileNameEx(h, 0)
-                return os.path.basename(exe).lower() == "cs2.exe"
+                return "cs2" if os.path.basename(exe).lower() == "cs2.exe" else None
             finally:
                 try:
                     win32api.CloseHandle(h)
                 except Exception:
                     pass
         except Exception:
-            return False
+            return None
     except Exception:
-        return False
+        return None
 
 
 def clear_overlay():
@@ -876,6 +957,92 @@ def clear_overlay():
             pme.end_drawing()
         except Exception:
             pass
+
+
+# ==================== Предпоказ оверлея (окно настроек в фокусе) ============
+# Имена-плейсхолдеры панели наблюдателей: показывают, как панель выглядит,
+# когда в игре реально есть зрители. Живая память при предпоказе НЕ
+# читается: игра может быть закрыта, а окно настроек - открыто.
+PREVIEW_SPECTATORS = ("Kovak", "Rispy", "Shr1", "Ботинок")
+
+# Демо-снимок панели голосований для предпоказа (структура — как у снимка
+# воркера голосований: features/votes.py::render_vote_block).
+# only_team=3 (CT), local_team=2 (T) - вражеское голосование: предпоказ
+# должен выглядеть так же, как живая панель, которая теперь показывает
+# только голосования противника (пункт 6, 13.12).
+PREVIEW_VOTE = {
+    "issue": 0,
+    "counts": [3, 1, 0, 0, 0],
+    "potential": 10,
+    "only_team": 3,
+    "yes_no": True,
+    "local_team": 2,
+    # Пункт 7: вопрос строится по номеру issue (0 = кик) из локализации -
+    # видно, как панель выглядит с текстом, не дожидаясь живого голосования.
+    "question": "Выгнать игрока …?",
+    "question_key": "#SFUI_vote_kick_player_other",
+}
+
+
+def render_preview(Options):
+    """Кадр-предпоказ оверлея при активном окне настроек (NERON).
+
+    Рисуются те же статичные панели, что и в бою, но на плейсхолдерных
+    данных: так настройки позиций/прозрачностей видно сразу, не запуская
+    игру. Живой рендер (ESP, радар) не подменяется - при фокусе на CS2
+    работает обычный путь ESP_Update.
+
+    Фокус НЕ на GUI -> пустой кадр (clear_overlay): функция безопасна для
+    вызова из main-лупа без проверок (игра закрыта/перезапускается).
+    """
+    _neron_has_focus()          # обновить вид фокуса (внутри кэш 0.2 c)
+    if _focus_mode() != "gui":
+        clear_overlay()
+        return
+    # Режим предпоказа выключен -> при фокусе на настройках кадр пустой.
+    try:
+        preview_on = bool(Options.get("EnableOverlayPreview", True))
+    except Exception:
+        preview_on = True
+    if not preview_on:
+        clear_overlay()
+        return
+    try:
+        pme.begin_drawing()
+    except Exception:
+        return
+    try:
+        static_layer.render_spectators(pme, Options, None, preview=True)
+    except Exception:
+        pass
+    try:
+        static_layer.render_votes(pme, Options, None, preview=True)
+    except Exception:
+        pass
+    try:
+        static_layer.render_active_list(pme, Options, preview=True)
+    except Exception:
+        pass
+    # Карточка бомбы: размер фиксирован (236x82), поэтому смена состояния
+    # её не меняет. В предпоказе - "заложена" с таймером: самый
+    # информативный вид (статус + прогресс-бар).
+    try:
+        if Options.get("EnableESPBombTimer", False):
+            draw_bomb_status_card(
+                planted=True,
+                time_left=25.0,
+                total_time=40.0,
+                pos_x_pct=Options.get("BombTimerPosX", 2),
+                pos_y_pct=Options.get("BombTimerPosY", 33),
+                bg_opacity=Options.get("OverlayBgOpacity", 92),
+                text_opacity=Options.get("OverlayTextOpacity", 100),
+            )
+    except Exception:
+        pass
+    try:
+        pme.end_drawing()
+    except Exception:
+        pass
 
 
 # ==================== Поток-ридер ====================
@@ -905,7 +1072,7 @@ _reader_thread = None
 def _get_player_name(proc, controller, o):
     """Имя игрока с TTL-кэшем. '?' и пустые читаются заново каждые
     NAME_TTL_RETRY секунд, валидные держатся NAME_TTL_OK."""
-    now = time.time()
+    now = time.monotonic()
     entry = _name_cache.get(controller)
     if entry is not None:
         name, ts = entry
@@ -925,7 +1092,7 @@ def _get_player_name(proc, controller, o):
     return name
 
 
-# ==================== Оружие в руках (Weapon Text) ====================
+# ==================== Оружие в руках (Weapon Icon) ====================
 # Индекс активного оружия - по калиброванной композиции noscopedot:
 #   pawn + m_pWeaponServices -> ws + m_hActiveWeapon -> entity по handle
 #   (конвенция entity-листа) -> ent + m_AttributeManager(C_EconEntity)
@@ -960,26 +1127,358 @@ def _weapon_display_name(idx):
     return None
 
 
-def _read_active_weapon_idx(proc, entity_list, pawn, o, sch):
-    """Индекс активного оружия павна. Ошибка чтения / неполная схема -
-    None (текст просто не рисуется)."""
+# Item definition index -> имя иконки в кэше functions/gameicons.py:
+# одноцветный SVG-силуэт из panorama/images/icons/equipment/<имя>.svg
+# (как в киллфиде/HUD). Ключи совпадают с WEAPON_NAMES: индекс -> и текст,
+# и иконка. Имя "p2000" - это hkp2000/CS2 P2000.
+WEAPON_ICONS = {
+    1: "deagle", 2: "elite", 3: "fiveseven",
+    4: "glock", 7: "ak47", 8: "aug", 9: "awp",
+    10: "famas", 11: "g3sg1", 13: "galilar",
+    14: "m249", 16: "m4a1", 17: "mac10",
+    19: "p90", 23: "mp5sd", 24: "ump45",
+    25: "xm1014", 26: "bizon", 27: "mag7",
+    28: "negev", 29: "sawedoff", 30: "tec9",
+    32: "p2000", 33: "mp7", 34: "mp9",
+    35: "nova", 36: "p250", 38: "scar20",
+    39: "sg556", 40: "ssg08", 42: "knife",
+    59: "knife", 60: "m4a1_silencer", 61: "usp_silencer",
+    63: "cz75a", 64: "revolver", 43: "flashbang",
+    44: "hegrenade", 45: "smokegrenade", 46: "molotov",
+    47: "decoy", 48: "incgrenade", 49: "c4",
+    68: "taser",
+}
+
+# Текст-фолбэк по имени иконки: пока кэш иконок ещё собирается (самый
+# первый запуск, ~5 с), вместо пустого места рисуем прежнее название.
+_WEAPON_ICON_TEXT = {icon: WEAPON_NAMES.get(idx, "Knife")
+                     for idx, icon in WEAPON_ICONS.items()}
+
+
+def _weapon_icon_name(idx):
+    if idx in WEAPON_ICONS:
+        return WEAPON_ICONS[idx]
+    if 500 <= idx <= 560:
+        return "knife"   # скиновые ножи, item def range
+    return None
+
+
+# Ёмкость магазина по item definition index (игровые константы, не
+# оффсеты: в дампах их нет). Нужна для заполнения полосы патронов
+# (clip / max_clip). Оружия без магазина (ножи, гранаты, C4) здесь нет -
+# у них патроны не показываются.
+AMMO_MAX_CLIP = {
+    1: 7, 2: 30, 3: 20, 4: 20, 7: 30, 8: 30, 9: 5, 10: 25, 11: 20,
+    13: 35, 14: 100, 16: 20, 17: 30, 19: 50, 23: 30, 24: 25, 25: 7,
+    26: 64, 27: 5, 28: 150, 29: 7, 30: 18, 32: 13, 33: 30, 34: 30,
+    35: 8, 36: 13, 38: 20, 39: 30, 40: 10, 60: 20, 61: 12, 63: 12,
+    64: 8, 68: 1,
+}
+
+# Носитель бомбы: кэш pawn -> (has_c4, ts). Инвентарь меняется редко,
+# перепроверяем раз в BOMB_CARRIER_TTL (подбор/дроп C4 подхватываются
+# с задержкой <= TTL).
+_bomb_carrier_cache = {}
+BOMB_CARRIER_TTL = 0.25
+
+
+def _handle_to_ent(proc, entity_list, handle):
+    """Указатель сущности по handle (конвенция entity-листа CS2)."""
+    if not handle:
+        return 0
+    index = handle & HANDLE_SER_MASK
+    try:
+        le = memfuncs.ProcMemHandler.ReadPointer(
+            proc, entity_list + ENT_BUCKET_STEP * (index >> 9) + ENT_IDENTITY)
+        if not le:
+            return 0
+        return memfuncs.ProcMemHandler.ReadPointer(
+            proc, le + ENT_STRIDE * (index & HANDLE_IDX_MASK))
+    except Exception:
+        return 0
+
+
+def _active_weapon_ent(proc, entity_list, pawn, sch):
+    ws_off = sch.get("m_pWeaponServices", 0)
+    aw_off = sch.get("m_hActiveWeapon", 0)
+    if not (ws_off and aw_off):
+        return 0
+    try:
+        ws = memfuncs.ProcMemHandler.ReadPointer(proc, pawn + ws_off)
+        if not ws:
+            return 0
+        try:
+            handle = int(memfuncs.ProcMemHandler.ReadUInt(proc, ws + aw_off))
+        except Exception:
+            handle = int(memfuncs.ProcMemHandler.ReadInt(proc, ws + aw_off)) & 0xFFFFFFFF
+        return _handle_to_ent(proc, entity_list, handle) if handle else 0
+    except Exception:
+        return 0
+
+
+def _read_active_ammo(proc, entity_list, pawn, o, sch, w_ent=None):
+    """(clip, reserve) активного оружия.
+
+    m_iClip1 - int32 в C_BasePlayerWeapon; m_pReserveAmmo - int32[2]
+    (резерв основного/вторичного слота), берём первый элемент.
+    Отрицательный/мусорный clip (ножи, гранаты) -> None: патронов нет.
+    """
+    clip_off = sch.get("m_iClip1", 0)
+    res_off = sch.get("m_pReserveAmmo", 0)
+    if not clip_off:
+        return None
+    if not w_ent:
+        w_ent = _active_weapon_ent(proc, entity_list, pawn, sch)
+    if not w_ent:
+        return None
+    try:
+        clip = int(memfuncs.ProcMemHandler.ReadInt(proc, w_ent + clip_off))
+        reserve = 0
+        if res_off:
+            reserve = int(memfuncs.ProcMemHandler.ReadInt(proc, w_ent + res_off))
+    except Exception:
+        return None
+    if clip < 0 or clip > 999:
+        return None
+    if reserve < 0 or reserve > 9999:
+        reserve = 0
+    return (clip, reserve)
+
+
+def _pawn_has_c4(proc, entity_list, pawn, o, sch, now):
+    """Есть ли C4 (itemdef 49) в инвентаре павна (m_hMyWeapons).
+    Кэш по pawn на BOMB_CARRIER_TTL: полный обход инвентаря не каждый скан."""
+    c = _bomb_carrier_cache.get(pawn)
+    if c is not None and (now - c[1]) < BOMB_CARRIER_TTL:
+        return c[0]
+    found = False
+    ws_off = sch.get("m_pWeaponServices", 0)
+    myw_off = sch.get("m_hMyWeapons", 0)
+    am_off = sch.get("m_AttributeManager", 0)
+    item_off = sch.get("m_Item", 0)
+    idx_off = sch.get("m_iItemDefinitionIndex", 0)
+    if ws_off and myw_off and am_off and item_off and idx_off:
+        try:
+            ws = memfuncs.ProcMemHandler.ReadPointer(proc, pawn + ws_off)
+            if ws:
+                base = ws + myw_off
+                cnt = int(memfuncs.ProcMemHandler.ReadInt(proc, base))
+                data = memfuncs.ProcMemHandler.ReadPointer(proc, base + 8)
+                if 0 < cnt <= 64 and data:
+                    raw = memfuncs.ProcMemHandler.ReadBytes(proc, data, cnt * 4)
+                    if raw and len(raw) >= cnt * 4:
+                        for k in range(0, cnt * 4, 4):
+                            h = struct.unpack_from('<I', raw, k)[0]
+                            if not h:
+                                continue
+                            we = _handle_to_ent(proc, entity_list, h)
+                            if not we:
+                                continue
+                            idx = int(memfuncs.ProcMemHandler.ReadUShort(
+                                proc, we + am_off + item_off + idx_off))
+                            if idx == 49:
+                                found = True
+                                break
+        except Exception:
+            found = False
+    if len(_bomb_carrier_cache) > 128:
+        _bomb_carrier_cache.clear()
+    _bomb_carrier_cache[pawn] = (found, now)
+    return found
+
+
+# ==================== C4 на земле / заложенная (иконка в мире) ====================
+# Скан entity list по имени класса (как nosmoke/glow): у выпавшей C4
+# владелец m_hOwnerEntity == 0, заложенная C4 - отдельная сущность
+# planted_c4. Результат кэшируется на GROUND_C4_SCAN_TTL, скан идёт в
+# потоке-ридере, рендер только читает кэш и проецирует точку.
+GROUND_C4_SCAN_TTL = 0.20
+GROUND_C4_MAX_INDEX = 2048
+GROUND_C4_FALLBACK_INDEX = 1024
+GROUND_C4_ICON_WORLD = 24.0
+GROUND_C4_ICON_MIN_PX = 12.0
+GROUND_C4_ICON_MAX_PX = 64.0
+GROUND_C4_ICON_DEFAULT_PX = 24.0
+_ground_c4_cache = {"ts": 0.0, "pos": None, "kind": ""}
+# Кэш класса сущности по указателю: ent -> (ident_ptr, kind). Занятые слоты
+# entity list каждый скан (0.2 с) заново читали identity ptr, designer name
+# ptr и строку класса; класс сущности не меняется, пока тот же identity.
+_c4_class_cache = {}
+
+
+def _c4_kind_from_class(name):
+    """'planted_c4' | 'weapon_c4' | '' по m_designerName сущности."""
+    low = (name or "").strip().lower()
+    if not low or "c4" not in low:
+        return ""
+    if "planted" in low:
+        return "planted_c4"
+    if "weapon" in low or low in ("c_c4", "c4"):
+        return "weapon_c4"
+    return ""
+
+
+def _class_name_from_ident(proc, ident):
+    """Имя класса сущности по уже прочитанному CEntityIdentity."""
+    try:
+        if not ident:
+            return ""
+        name_ptr = memfuncs.ProcMemHandler.ReadPointer(
+            proc, ident + ENT_DESIGNER_NAME)
+        if not name_ptr:
+            return ""
+        raw = memfuncs.ProcMemHandler.ReadString(proc, name_ptr, 32)
+        if not raw or raw == "?":
+            return ""
+        return raw
+    except Exception:
+        return ""
+
+
+def _read_entity_class_name(proc, ent):
+    """Имя класса сущности через CEntityIdentity.m_designerName."""
+    try:
+        ident = memfuncs.ProcMemHandler.ReadPointer(proc, ent + ENT_IDENTITY)
+        return _class_name_from_ident(proc, ident)
+    except Exception:
+        return ""
+
+
+def _c4_ground_ent_pos(proc, ent, o):
+    """Позиция сущности C4: C_BaseEntity.m_pGameSceneNode -> m_vecAbsOrigin."""
+    try:
+        scene = memfuncs.ProcMemHandler.ReadPointer(proc, ent + o.m_pGameSceneNode)
+        if not scene:
+            return None
+        pos = memfuncs.ProcMemHandler.ReadVec(proc, scene + o.m_vecAbsOrigin)
+        if pos is None or _vec3_zero(pos):
+            return None
+        return (float(pos.x), float(pos.y), float(pos.z))
+    except Exception:
+        return None
+
+
+def _scan_ground_c4(proc, entity_list, o, now):
+    """Обновить _ground_c4_cache (с TTL). Ищет planted_c4 / лежащую weapon_c4."""
+    c = _ground_c4_cache
+    if c["ts"] and (now - c["ts"]) < GROUND_C4_SCAN_TTL:
+        return
+    c["ts"] = now
+    c["pos"] = None
+    c["kind"] = ""
+    if not entity_list:
+        return
+    scene_off = int(getattr(o, "m_pGameSceneNode", 0) or 0)
+    abs_off = int(getattr(o, "m_vecAbsOrigin", 0) or 0)
+    if not (scene_off and abs_off):
+        return
+    owner_off = 0
+    try:
+        owner_off = int(noscopedot._get_schema().get("m_hOwnerEntity", 0) or 0)
+    except Exception:
+        owner_off = 0
+    hi_off = int(getattr(o, "dwGameEntitySystem_highestEntityIndex", 0) or 0)
+    try:
+        highest = int(memfuncs.ProcMemHandler.ReadInt(
+            proc, entity_list + hi_off)) if hi_off else 0
+    except Exception:
+        highest = 0
+    if highest < 64:
+        highest = GROUND_C4_FALLBACK_INDEX
+    max_idx = min(highest + 1, GROUND_C4_MAX_INDEX)
+    le_cache = {}
+    for i in range(1, max_idx):
+        try:
+            bucket = i >> 9
+            le = le_cache.get(bucket, 0)
+            if not le:
+                le = memfuncs.ProcMemHandler.ReadPointer(
+                    proc, entity_list + ENT_BUCKET_STEP * bucket + ENT_IDENTITY)
+                le_cache[bucket] = le or 0
+            if not le:
+                continue
+            ent = memfuncs.ProcMemHandler.ReadPointer(
+                proc, le + ENT_STRIDE * (i & HANDLE_IDX_MASK))
+            if not ent:
+                continue
+            ident = memfuncs.ProcMemHandler.ReadPointer(proc, ent + ENT_IDENTITY)
+            if not ident:
+                continue
+            cached = _c4_class_cache.get(ent)
+            if cached is not None and cached[0] == ident:
+                kind = cached[1]
+            else:
+                kind = _c4_kind_from_class(_class_name_from_ident(proc, ident))
+                if len(_c4_class_cache) > 2048:
+                    _c4_class_cache.clear()
+                _c4_class_cache[ent] = (ident, kind)
+            if not kind:
+                continue
+            if kind == "weapon_c4" and owner_off:
+                owner = int(memfuncs.ProcMemHandler.ReadInt(
+                    proc, ent + owner_off))
+                if owner not in (0, -1):
+                    continue  # C4 в руках/инвентаре - не на земле
+            pos = _c4_ground_ent_pos(proc, ent, o)
+            if pos is None:
+                continue
+            c["pos"] = pos
+            c["kind"] = kind
+            if kind == "planted_c4":
+                break  # заложенная приоритетнее выпавшей
+        except Exception:
+            continue
+
+
+def _world_icon_px(view_matrix, pos, world=GROUND_C4_ICON_WORLD,
+                   min_px=GROUND_C4_ICON_MIN_PX,
+                   max_px=GROUND_C4_ICON_MAX_PX,
+                   default_px=GROUND_C4_ICON_DEFAULT_PX):
+    """Высота мировой иконки в px через экранную производную view matrix."""
+    try:
+        mat = view_matrix.matrix
+        row = mat[1]
+        up_len = _m.sqrt(float(row[0]) ** 2 + float(row[1]) ** 2
+                         + float(row[2]) ** 2)
+        w = (float(mat[3][0]) * float(pos[0])
+             + float(mat[3][1]) * float(pos[1])
+             + float(mat[3][2]) * float(pos[2])
+             + float(mat[3][3]))
+        sh = float(getattr(globals, "SCREEN_HEIGHT", 1080) or 1080)
+        if (up_len > 1e-6 and w > 0.01
+                and _m.isfinite(up_len) and _m.isfinite(w)):
+            px = 0.5 * sh * up_len * float(world) / w
+            if _m.isfinite(px):
+                return max(float(min_px), min(float(max_px), px))
+    except Exception:
+        pass
+    return float(default_px)
+
+
+def _resolve_active_weapon(proc, entity_list, pawn, o, sch):
+    """(m_iItemDefinitionIndex, w_ent) активного оружия павна.
+
+    Один резолв weapon services -> handle -> entity на цель: раньше
+    _read_active_weapon_idx и _read_active_ammo (через _active_weapon_ent)
+    делали эту цепочку дважды. (None, 0) - ошибка/неполная схема.
+    """
     ws_off = sch.get("m_pWeaponServices", 0)
     aw_off = sch.get("m_hActiveWeapon", 0)
     am_off = sch.get("m_AttributeManager", 0)
     item_off = sch.get("m_Item", 0)
     idx_off = sch.get("m_iItemDefinitionIndex", 0)
     if not (ws_off and aw_off and am_off and item_off and idx_off):
-        return None
+        return None, 0
     try:
         ws = memfuncs.ProcMemHandler.ReadPointer(proc, pawn + ws_off)
         if not ws:
-            return None
+            return None, 0
         try:
             handle = int(memfuncs.ProcMemHandler.ReadUInt(proc, ws + aw_off))
         except Exception:
             handle = int(memfuncs.ProcMemHandler.ReadInt(proc, ws + aw_off)) & 0xFFFFFFFF
         if not handle:
-            return None
+            return None, 0
         index = handle & HANDLE_SER_MASK
         # Кэш по handle: индекс оружия постоянен, НО handle в CS2
         # ПЕРЕИСПОЛЬЗУЕТСЯ - после смены оружия в слоте может быть другая
@@ -998,33 +1497,42 @@ def _read_active_weapon_idx(proc, entity_list, pawn, o, sch):
             except Exception:
                 ent_now = 0
             if ent_now and ent_now == ent_c:
-                return idx_c
+                return idx_c, ent_c
             _wpn_idx_cache.pop(handle, None)
         le = memfuncs.ProcMemHandler.ReadPointer(
             proc, entity_list + ENT_BUCKET_STEP * (index >> 9) + ENT_IDENTITY)
         if not le:
-            return None
+            return None, 0
         ent = memfuncs.ProcMemHandler.ReadPointer(
             proc, le + ENT_STRIDE * (index & HANDLE_IDX_MASK))
         if not ent:
-            return None
+            return None, 0
         idx = int(memfuncs.ProcMemHandler.ReadUShort(proc, ent + am_off + item_off + idx_off))
         if len(_wpn_idx_cache) > 512:
             _wpn_idx_cache.clear()
         _wpn_idx_cache[handle] = (ent, idx)
-        return idx
+        return idx, ent
     except Exception:
-        return None
+        return None, 0
 
 
-def _apply_visibility(proc, ents, local_eye, local_fwd, smokes, want_bones):
+def _read_active_weapon_idx(proc, entity_list, pawn, o, sch):
+    """Индекс активного оружия павна. Ошибка чтения / неполная схема -
+    None (текст просто не рисуется)."""
+    return _resolve_active_weapon(proc, entity_list, pawn, o, sch)[0]
+
+
+def _apply_visibility(proc, ents, local_eye, local_fwd, smokes, want_bones,
+                      only_enemies=False):
     """Второй проход: видимость целей + видимость костей.
 
     Ближайший к прицелу враг получает полный расчёт по костям, остальные
     в передней полусфере - упрощённый (5 точек). За пределами
     ±VIEW_SKIP_DEG лучи не пускаются: цель гарантированно за кадром.
     Дым учитывается всегда (get_visibility), hold его не перекрывает.
-    """
+
+    only_enemies=True (командный фильтр ESP): тиммейты в снапшоте нужны
+    только радару, лучи BVH на них не тратятся - visible=False, bone_vis=None."""
     if not ents:
         return ents
 
@@ -1051,17 +1559,39 @@ def _apply_visibility(proc, ents, local_eye, local_fwd, smokes, want_bones):
 
     result = []
     now = time.time()
+    # Один пакет лучей BVH на все непокрытые кэшем цели (нативный трассировщик).
+    batch_items = []
+    batch_pos = []   # индекс в batch_items для каждой цели, -1 зона, -2 тиммейт
+    for i, ent in enumerate(ents):
+        a = scored[i]
+        if a is not None and a > VIEW_SKIP_DEG:
+            batch_pos.append(-1)
+            continue
+        if only_enemies and not ent.is_enemy:
+            batch_pos.append(-2)
+            continue
+        tier = "full" if (i == nearest and want_bones) else "simple"
+        batch_pos.append(len(batch_items))
+        batch_items.append((ent.pawn, ent.bones, ent.head, ent.pelvis, tier))
+    try:
+        # Зона ±VIEW_SKIP_DEG уже проверена выше (scored): forward не передаём,
+        # чтобы get_visibility_batch не считал angle_to_point повторно.
+        batch_res = get_visibility_batch(
+            local_eye, batch_items, smokes=smokes, forward=None, now=now)
+    except Exception:
+        batch_res = [(True, None)] * len(batch_items)
     for i, ent in enumerate(ents):
         a = scored[i]
         if a is not None and a > VIEW_SKIP_DEG:
             # Вне ±90°: ничего не считаем. Кости - базовым цветом.
             result.append(ent._replace(visible=False, bone_vis=None))
             continue
-        tier = "full" if (i == nearest and want_bones) else "simple"
+        if batch_pos[i] == -2:
+            # Тиммейт под командным фильтром ESP: лучи не тратились.
+            result.append(ent._replace(visible=False, bone_vis=None))
+            continue
         try:
-            vis, bvis = get_visibility(
-                ent.pawn, local_eye, ent.bones, ent.head, ent.pelvis,
-                tier=tier, smokes=smokes, forward=local_fwd, now=now)
+            vis, bvis = batch_res[batch_pos[i]]
         except Exception:
             vis, bvis = True, None
         if vis:
@@ -1098,6 +1628,13 @@ def _scan_once(st):
     opt_name = bool(opts.get("EnableESPNameText", False))
     opt_visible = bool(opts.get("ESP_VisibleCheckBox", False))
     opt_weapon = bool(opts.get("EnableESPWeaponText", False))
+    opt_armor = bool(opts.get("EnableESPArmorText", False)
+                     or opts.get("EnableESPArmorBarRendering", False))
+    opt_ammo = bool(opts.get("EnableESPAmmoText", False)
+                    or opts.get("EnableESPAmmoBarRendering", False))
+    opt_bomb = bool(opts.get("EnableESPBombCarrier", False))
+    opt_scoped = bool(opts.get("EnableESPScoped", False))
+    opt_ground = bool(opts.get("EnableESPBombGround", False))
 
     # Снапшот нужен не только ESP: радар (EnableRadar) читает те же позиции
     # из _snapshot. Если отключены все подопции ESP, но включён радар -
@@ -1105,29 +1642,16 @@ def _scan_once(st):
     # ни врагов, ни тиммейтов - исторический баг: окно есть, внутри пусто.
     # ESP должен сканироваться независимо от радара: мастер-чебокс EnableESP
     # достаточно для запуска скана (подопции - только то, что рисуется).
-    # Раньше гейт требовал (esp_render или radar_render), и при выключенном
-    # радаре без активных подопций скан не шёл - _snapshot оставался пустым,
-    # ESP не рисовался, а при включении радара "внезапно" начинал работать.
-    esp_render = bool(opts.get("EnableESP", True)) and any((
-        opts.get("EnableESPBoxRendering", False),
-        opts.get("EnableESPNameText", False),
-        opts.get("EnableESPDistanceText", False),
-        opts.get("EnableESPHealthText", False),
-        opts.get("EnableESPHealthBarRendering", False),
-        opts.get("EnableESPTracerRendering", False),
-        opts.get("EnableESPSkeletonRendering", False),
-        opts.get("EnableESPWeaponText", False),
-    ))
     radar_render = bool(opts.get("EnableRadar", False))
     if not bool(opts.get("EnableESP", True)) and not radar_render:
         return []
 
     # Видимость нужна только ESP: радар её не использует (цвета - командные/
-    # игровые). opt_visible не зависит от esp_render: галочка
+    # игровые). opt_visible не зависит от подопций ESP: галочка
     # ESP_VisibleCheckBox должна работать даже если в ESP включено только
     # отображение видимости (без боков/скелета). Иначе при выключенном радаре
-    # и без подопций ESP скан шёл, но visible=False у всех целей - «ESP не
-    # работает». Радар сам поднимает BVH через set_needed(True, owner="radar").
+    # и без подопций ESP visible=False у всех целей - «ESP не работает».
+    # Радар сам поднимает BVH через set_needed(True, owner="radar").
     # Дым учитывается всегда (см. visibility.get_visibility): при NoSmoke
     # дым визуально убран, но физически цель за ним не видна.
 
@@ -1267,7 +1791,11 @@ def _scan_once(st):
     except Exception:
         ctrl_buf = None
 
-    _now_scan = time.time()
+    # Схема оружия/бомбы одна на проход (раньше noscopedot._get_schema()
+    # звалась на каждую сущность внутри цикла).
+    sch = noscopedot._get_schema() if (opt_weapon or opt_ammo or opt_bomb) else None
+
+    _now_scan = time.monotonic()
 
     out = []
     _le2_cache = {}   # бакет -> list_entry павнов, кэш на проход
@@ -1372,8 +1900,10 @@ def _scan_once(st):
             if dist < MIN_TARGET_DIST:
                 continue
 
-            # Bulk-кости: и head, и скелет, и кость-крепление трейсера - одним чтением
-            head, bones, pelvis = _read_bones_bulk(proc, bone_matrix)
+            # Bulk-кости: и head, и скелет, и кость-крепление трейсера - одним чтением.
+            # Словарь костей распаковывается только для скелета (want_bones):
+            # при выключенном скелете нужны лишь голова и таз.
+            head, bones, pelvis = _read_bones_bulk(proc, bone_matrix, opt_skeleton)
             if head is None or _vec3_zero(head):
                 continue
             if opt_skeleton:
@@ -1383,32 +1913,74 @@ def _scan_once(st):
 
             name = _get_player_name(proc, controller, o) if opt_name else None
 
-            # Активное оружие: только когда текст включен, кэш по handle
+            # Активное оружие: только когда иконка/патроны/бомба включены.
+            # В поле weapon лежит имя иконки (ak47, hegrenade...) из gameicons.
             weapon = None
-            if opt_weapon:
-                sch = noscopedot._get_schema()
-                widx = _read_active_weapon_idx(proc, entity_list, pawn, o, sch)
-                if widx is not None:
-                    weapon = _weapon_display_name(widx)
+            armor = 0
+            ammo_clip = -1
+            ammo_max = 0
+            ammo_reserve = 0
+            has_bomb = False
+            widx = None
+            w_ent = 0
+            if opt_weapon or opt_ammo:
+                widx, w_ent = _resolve_active_weapon(proc, entity_list, pawn, o, sch)
+                if opt_weapon and widx is not None:
+                    weapon = _weapon_icon_name(widx)
+            if opt_armor:
+                try:
+                    _av = int(getattr(o, "m_ArmorValue", 0) or 0)
+                    if _av:
+                        armor = int(memfuncs.ProcMemHandler.ReadInt(proc, pawn + _av))
+                except Exception:
+                    armor = 0
+                if armor < 0:
+                    armor = 0
+                elif armor > 100:
+                    armor = 100
+            if opt_ammo:
+                try:
+                    _am = _read_active_ammo(proc, entity_list, pawn, o, sch, w_ent)
+                except Exception:
+                    _am = None
+                if _am is not None:
+                    ammo_clip, ammo_reserve = _am
+                    ammo_max = int(AMMO_MAX_CLIP.get(widx, 0) or 0) if widx is not None else 0
+                    if ammo_max <= 0:
+                        ammo_max = max(ammo_clip, 1)
+            if opt_bomb:
+                try:
+                    has_bomb = _pawn_has_c4(proc, entity_list, pawn, o, sch, _now_scan)
+                except Exception:
+                    has_bomb = False
+            is_scoped = False
+            if opt_scoped:
+                try:
+                    _sc_off = int(getattr(o, "m_bIsScoped", 0) or 0)
+                    if _sc_off:
+                        is_scoped = bool(memfuncs.ProcMemHandler.ReadBool(
+                            proc, pawn + _sc_off))
+                except Exception:
+                    is_scoped = False
 
             # Видимость считается ВТОРЫМ проходом после сбора всех целей:
             # для тиров нужен «ближайший к прицелу» (см. _apply_visibility).
             visible = False
             # Углы взгляда игрока (yaw) - для стрелки направления на радаре.
+            # Нужны только когда радар включён (ESP их не использует).
             _yaw = 0.0
-            try:
-                if o_eye:
+            if radar_render and o_eye:
+                try:
                     _yaw = memfuncs.ProcMemHandler.ReadFloat(
                         proc, pawn + o_eye + 4)
-            except Exception:
-                _yaw = 0.0
+                except Exception:
+                    _yaw = 0.0
             # Цвет игрока в игре (палитра из 5 цветов). Читается только когда
             # нужен радару (там им красятся игроки) и кэшируется на секунду.
             _pcolor = -1
-            if radar_render:
+            if radar_render and _playercolor is not None:
                 try:
-                    from features import playercolor as _pc
-                    _pcolor = _pc.read_index(proc, entity_list, pawn, o)
+                    _pcolor = _playercolor.read_index(proc, entity_list, pawn, o)
                     if _pcolor is None:
                         _pcolor = -1
                 except Exception:
@@ -1429,6 +2001,12 @@ def _scan_once(st):
                 scene_node=scene_node,
                 yaw=_yaw,
                 pcolor=_pcolor,
+                armor=armor,
+                ammo_clip=ammo_clip,
+                ammo_max=ammo_max,
+                ammo_reserve=ammo_reserve,
+                has_bomb=has_bomb,
+                is_scoped=is_scoped,
             ))
         except Exception:
             continue
@@ -1438,18 +2016,26 @@ def _scan_once(st):
     # невидимых в белый — отдельная опция opt_visible_box, она не должна
     # быть precondition для самого расчёта. Иначе при выключенном радаре и
     # толькоVisibleCheckBox (без боков/скелета) visible=False у всех целей
-    # — «ESP не работает». С выключенной галочкой видимости — fail-open,
-    # все visible=True, работает сразу.
+    # — «ESP не работает».
+    # С выключенной галочкой видимости BVH-проверка не считается: цели
+    # остаются visible=False из цикла выше (фактически рисуются как обычно,
+    # потому что окраска "невидимых в белый" - только при opt_visible_box,
+    # а скелет рисуется базовым цветом при bone_vis=None).
     if opt_visible and out:
         try:
             _dbg_vis0 = _esp_dbg_t()   # [ESP-LAG-DBG]
             out = _apply_visibility(
                 proc, out, local_eye, local_fwd, st.get("smokes"),
-                bool(opt_skeleton))
+                bool(opt_skeleton), only_enemies=opt_team_check)
             _esp_dbg_section("vis", _dbg_vis0)   # [ESP-LAG-DBG] BVH-видимость
         except Exception:
             # Fail-open: сбой проверки не должен гасить весь ESP.
             out = [e._replace(visible=True, bone_vis=None) for e in out]
+    if opt_ground:
+        try:
+            _scan_ground_c4(proc, entity_list, o, time.monotonic())
+        except Exception:
+            pass
     return out
 
 
@@ -1490,6 +2076,149 @@ def _ensure_reader():
         _reader_thread.start()
 
 
+def _draw_center_top(pme, Options, processHandle, clientBaseAddress, Offsets,
+                    noscope_col, noscope_thick):
+    """Крест NoScope-оверлея + кастомный прицел поверх ESP.
+    Вызывается после цикла по целям и бомб-карты, а в ветке
+    view_matrix=None - вместо них: цикла нет, но крест/прицел
+    обязаны появиться в кадре.
+    Снятие скопа - целиком в fovchanger (там же гейт снайперок на снятие).
+    «В прицеле» - единый эталон noscopedot._in_scope: первичный признак
+    m_zoomLevel снайперки (1/2), FOV/m_bIsScoped только фоллбэк."""
+    # ===== NoScope-оверлей (крест при снятом скопе): ТОЛЬКО рисование =====
+    try:
+        if bool(Options.get("EnableNoScopeOverlay", False)):
+            off = Offsets.offset
+            # Живое состояние (павн/зум/оружие) - из кэша TTL 40 мс:
+            # раньше читалось каждый кадр (~6 чтений на КАДР).
+            _now_ns = time.monotonic()
+            _c = _ns_live_cache
+            if (_now_ns - _c["ts"]) >= _LIVE_TTL:
+                _c["ts"] = _now_ns
+                _lp = 0
+                try:
+                    _lp = memfuncs.ProcMemHandler.ReadPointer(
+                        processHandle, clientBaseAddress + off.dwLocalPlayerPawn)
+                except Exception:
+                    _lp = 0
+                _w = None
+                _zl = -1
+                if _lp:
+                    try:
+                        _res = noscopedot._weapon_index(
+                            processHandle, clientBaseAddress, _lp, off,
+                            noscopedot._get_schema())
+                        if _res is not None:
+                            _w, _zl = _res[0], _res[1]
+                    except Exception:
+                        _w, _zl = None, -1
+                # В прицеле - по ЕДИНОМУ эталону (noscopedot._in_scope):
+                # первичный признак m_zoomLevel снайперки, FOV/m_bIsScoped
+                # только фоллбэк. FOV пишем мы сами, поэтому как первичный
+                # признак он врал (жалоба 16.12).
+                _z = False
+                if _lp:
+                    try:
+                        _z = noscopedot._in_scope(
+                            processHandle, _lp, off,
+                            -1 if _w is None else _w, _zl, Options)
+                    except Exception:
+                        _z = False
+                _c["lp"] = _lp
+                _c["zoomed"] = _z
+                _c["widx"] = _w
+            zoomed = bool(_c["zoomed"])
+            lp = _c["lp"]
+
+            # 1-й зум при включённой фиче: fovchanger снял чёрноту и
+            # выставил широкий FOV - оба обычных признака "в зуме"
+            # (m_bIsScoped, низкий m_iFOV) молчат, но игрок в прицеле.
+            # Флаг ведёт fovchanger (NoScopeWideZoom), здесь - только
+            # отрисовка: крест нужен, круг-граница скопа - нет.
+            _wide_zoom = bool(Options.get("NoScopeWideZoom", False))
+            if _wide_zoom:
+                zoomed = True
+
+            # Гейт снайперок: крест - только с AWP/SSG08/SCAR-20/G3SG1 в
+            # руках. AUG/SG553 держат нативный скоуп - крест поверх него
+            # не нужен. Схема/список - единые источники (noscopedot), чтение
+            # - та же калиброванная композиция, что у Weapon Text. Сбой
+            # чтения -> крест off, нативный прицел остаётся чистым.
+            if zoomed:
+                # Гейт снайперок - индекс оружия уже из кэша.
+                _widx = _c["widx"]
+                if _widx is None or _widx not in noscopedot.SNIPER_ITEM_IDS:
+                    zoomed = False
+
+            if zoomed:
+                sw2, sh2 = globals.SCREEN_WIDTH, globals.SCREEN_HEIGHT
+                # Центр креста - тот же, что у точки ноускопа и у нативного
+                # прицела игры: центр КЛИЕНТСКОЙ области окна CS2 (плюс
+                # компенсация origin окна оверлея). Раньше рисовали по
+                # SCREEN_WIDTH//2: окно оверлея создаётся в (1,1) и на
+                # 1 px меньше экрана, из-за чего крест уезжал на +1/+1 -
+                # юзер видел, что он не совпадает с точкой (16.12).
+                _ccx, _ccy = calculations.native_crosshair_center()
+                _ccx, _ccy = int(_ccx), int(_ccy)
+                # Цвет и толщина - общие для креста и круга (ТЗ 2026-10-08):
+                # читаются на внешнем уровне ESP_Update (см. noscope_col).
+                col = noscope_col
+                thick = noscope_thick
+                pme.draw_line(_ccx, 0, _ccx, sh2, color=col, thick=thick)
+                pme.draw_line(0, _ccy, sw2, _ccy, color=col, thick=thick)
+                # Круг - граница чёрного поля нативного скопа (как если бы
+                # скоп не отключался). Замер скриншота юзера (1920x1080,
+                # 2026-10-08): окно скопа - КРУГ, r = 432px = 0.4 * высота
+                # экрана, центр = центр экрана (медианы по четвертям
+                # 430-439, симметрия подтверждена). На других разрешениях
+                # масштаб по высоте; если не совпадёт - скажет, добавим
+                # слайдер радиуса. Замкнутая ломаная из draw_line, как
+                # маркер смока в nosmoke: у raylib circle_lines нет thick.
+                # 1-й зум с широким FOV: скопа-круга нет, только крест.
+                if not _wide_zoom:
+                    _r = sh2 * 0.4
+                    # Центр - тот же, что у креста (центр клиента игры).
+                    _cxx, _cyy = _ccx, _ccy
+                    _px = [_cxx + _r * _ux for _ux, _uy in _CIRCLE_UNIT_64]
+                    _py = [_cyy + _r * _uy for _ux, _uy in _CIRCLE_UNIT_64]
+                    _n = _CIRCLE_SEGMENTS_64
+                    for _i in range(_n):
+                        _j = (_i + 1) % _n
+                        pme.draw_line(int(_px[_i]), int(_py[_i]),
+                                      int(_px[_j]), int(_py[_j]),
+                                      color=col, thick=thick)
+    except Exception:
+        pass
+
+    # Круг FOV аима: визуализация зоны аима (радиус = AimbotFOV, цвет = FOV_color).
+    # Гейт: EnableAimFovCircle (чекбокс во вкладке Aimbot).
+    try:
+        if bool(Options.get("EnableAimFovCircle", False)):
+            _af_r = int(float(Options.get("AimbotFOV", 75)))
+            # Центр - центр прицела игры (тот же, что у креста).
+            _af_cx, _af_cy = calculations.native_crosshair_center()
+            _af_cx, _af_cy = int(_af_cx), int(_af_cy)
+            _af_col = _col(str(Options.get("FOV_color", "#FFFFFF") or "#FFFFFF"))
+            _af_px = [_af_cx + _af_r * _ux for _ux, _uy in _CIRCLE_UNIT_64]
+            _af_py = [_af_cy + _af_r * _uy for _ux, _uy in _CIRCLE_UNIT_64]
+            _af_n = _CIRCLE_SEGMENTS_64
+            for _fi in range(_af_n):
+                _fj = (_fi + 1) % _af_n
+                pme.draw_line(int(_af_px[_fi]), int(_af_py[_fi]),
+                              int(_af_px[_fj]), int(_af_py[_fj]),
+                              color=_af_col, thick=2.0)
+    except Exception:
+        pass
+
+    # Кастомный прицел - центр поверх ESP (см. docstring). Оба центровые,
+    # состояния почти взаимоисключающие: прицел молчит в живом зуме.
+    try:
+        static_layer.render_crosshair(pme, processHandle, clientBaseAddress, Offsets, Options)
+    except Exception:
+        pass
+
+
+
 def ESP_Update(processHandle, clientBaseAddress, Options, Offsets, SharedBombState, SharedRuntime=None):
     global _cam_origin_ok
     _ensure_reader()
@@ -1499,6 +2228,17 @@ def ESP_Update(processHandle, clientBaseAddress, Options, Offsets, SharedBombSta
         # (см. clear_overlay): оверлей гаснет, прошлый кадр не залипает.
         clear_overlay()
         return
+
+    # Фокус на окне настроек -> ЖИВОЙ рендер, как и в бою: окно чита
+    # клик-сквозное, оверлей topmost рисуется поверх него, и настройки
+    # видно вживую (исходное поведение v8.5).
+    # Раньше здесь стоял render_preview + return: при активном окне
+    # настроек оверлей целиком подменялся демо-панелями, а при
+    # EnableOverlayPreview=False (дефолт settings.json) вообще гас -
+    # отсюда жалоба «при активном окне перестал отображаться оверлей».
+    # Предпоказ остался только на случай, когда живой рендер невозможен
+    # (игра закрыта/не читается): его вызывает main.py в ветке сбоя
+    # процесса (esp.render_preview).
 
     # Обновляем состояние для ридера; смена процесса - сброс кэшей
     # (имена, оружие, кости: после рестарта игры хэндлы переиспользуются).
@@ -1511,9 +2251,20 @@ def ESP_Update(processHandle, clientBaseAddress, Options, Offsets, SharedBombSta
         _wpn_idx_cache.clear()
         _fresh_cache.clear()
         _ctrl_field_cache.clear()
+        _smooth_cache.clear()
+        _bomb_carrier_cache.clear()
+        _bomb_fresh_cache["ts"] = 0.0
+        _bomb_fresh_cache["fresh"] = False
+        _radar_pos_cache.update(ts=0.0, origin=None, yaw=0.0)
+        _ns_live_cache.update(ts=0.0, lp=0, zoomed=False, widx=None)
+        _c4_class_cache.clear()
+        _ground_c4_cache["ts"] = 0.0
+        _ground_c4_cache["pos"] = None
+        _ground_c4_cache["kind"] = ""
         # Новый процесс игры = новая матрица вида: подтверждать позицию
         # камеры заново (иначе осталась бы старая проверка от прошлой сессии).
         _cam_origin_ok = False
+    _reader_state["offsets"] = Offsets
     _reader_state["opts"] = Options
     # Снапшот смоков один раз на кадр (Manager-IPC); поток сканера читает
     # его без обращения к Manager.
@@ -1535,6 +2286,13 @@ def ESP_Update(processHandle, clientBaseAddress, Options, Offsets, SharedBombSta
     opt_distance = Options.get("EnableESPDistanceText", False)
     opt_health_text = Options.get("EnableESPHealthText", False)
     opt_health_bar = Options.get("EnableESPHealthBarRendering", False)
+    opt_armor_text = Options.get("EnableESPArmorText", False)
+    opt_armor_bar = Options.get("EnableESPArmorBarRendering", False)
+    opt_ammo_text = Options.get("EnableESPAmmoText", False)
+    opt_ammo_bar = Options.get("EnableESPAmmoBarRendering", False)
+    opt_bomb_icon = Options.get("EnableESPBombCarrier", False)
+    opt_scoped = Options.get("EnableESPScoped", False)
+    opt_bomb_ground = Options.get("EnableESPBombGround", False)
     opt_tracer = Options.get("EnableESPTracerRendering", False)
     opt_skeleton = Options.get("EnableESPSkeletonRendering", False)
     opt_visible_box = Options.get("ESP_VisibleCheckBox", False)
@@ -1546,6 +2304,9 @@ def ESP_Update(processHandle, clientBaseAddress, Options, Offsets, SharedBombSta
     if not bool(Options.get("EnableESP", True)):
         opt_box = opt_name = opt_distance = opt_health_text = False
         opt_health_bar = opt_tracer = opt_skeleton = opt_visible_box = False
+        opt_armor_text = opt_armor_bar = opt_ammo_text = False
+        opt_ammo_bar = opt_bomb_icon = False
+        opt_scoped = opt_bomb_ground = False
         opt_weapon = False
 
     # Свежие кости в кадре нужны только когда их реально рисуем
@@ -1556,7 +2317,9 @@ def ESP_Update(processHandle, clientBaseAddress, Options, Offsets, SharedBombSta
     # тянет свежие origin/скорость/кости из памяти для каждого игрока
     # КАЖДЫЙ кадр (10 игроков x 240 FPS = тысячи лишних чтений).
     need_any_esp = bool(opt_box or opt_name or opt_distance or opt_health_text
-                        or opt_health_bar or opt_tracer or opt_skeleton
+                        or opt_health_bar or opt_armor_text or opt_armor_bar
+                        or opt_ammo_text or opt_ammo_bar or opt_bomb_icon
+                        or opt_scoped or opt_tracer or opt_skeleton
                         or opt_weapon or opt_visible_box)
     # Трейсер рисуется и для заэкранных противников -> для него отсечка
     # "игрок за кадром" недопустима.
@@ -1567,9 +2330,56 @@ def ESP_Update(processHandle, clientBaseAddress, Options, Offsets, SharedBombSta
 
     sync_skel = bool(Options.get("ESP_HealthSyncSkeleton", True))
     sync_bar = bool(Options.get("ESP_HealthSyncBar", True))
+    sync_armor = bool(Options.get("ESP_ArmorSyncBar", True))
+    sync_ammo = bool(Options.get("ESP_AmmoSyncBar", True))
     skel_scale = float(Options.get("ESP_SkeletonThicknessScale", 1.0) or 1.0)
     box_scale = float(Options.get("ESP_BoxThicknessScale", 1.0) or 1.0)
     bar_scale = float(Options.get("ESP_HealthBarThicknessScale", 1.0) or 1.0)
+
+    # Редактор положения ESP: раскладка, зазор, отступ и размер текста/иконок
+    # читаются раз в кадр, план (кэш по строке раскладки и маске включённых)
+    # строится до цикла по сущностям - в цикле нет ни Options.get, ни разбора
+    # JSON.
+    _layout_raw = Options.get("ESP_Layout", "")
+    try:
+        _layout_gap = float(Options.get("ESP_LayoutGap", _esp_layout.DEFAULT_GAP))
+    except Exception:
+        _layout_gap = float(_esp_layout.DEFAULT_GAP)
+    if _layout_gap != _layout_gap:
+        _layout_gap = float(_esp_layout.DEFAULT_GAP)
+    _layout_gap = max(float(_esp_layout.GAP_MIN),
+                      min(float(_esp_layout.GAP_MAX), _layout_gap))
+    _layout_offset = _esp_layout.clamp_offset(
+        Options.get("ESP_LayoutOffset", _esp_layout.DEFAULT_OFFSET))
+    _layout_size = _esp_layout.clamp_size(
+        Options.get("ESP_LayoutSize", _esp_layout.DEFAULT_SIZE))
+    _esp_font_px = _esp_layout.font_px(_layout_size)
+    _esp_row_h = _esp_layout.text_row_h(_esp_font_px)
+    _esp_icon_w, _esp_icon_h = _esp_layout.icon_size(_layout_size)
+    _layout_mask = 0
+    if opt_name:
+        _layout_mask |= _esp_layout.BIT["name"]
+    if opt_weapon:
+        _layout_mask |= _esp_layout.BIT["weapon"]
+    if opt_distance:
+        _layout_mask |= _esp_layout.BIT["distance"]
+    if opt_health_text:
+        _layout_mask |= _esp_layout.BIT["health_text"]
+    if opt_health_bar:
+        _layout_mask |= _esp_layout.BIT["health_bar"]
+    if opt_armor_text:
+        _layout_mask |= _esp_layout.BIT["armor_text"]
+    if opt_armor_bar:
+        _layout_mask |= _esp_layout.BIT["armor_bar"]
+    if opt_ammo_text:
+        _layout_mask |= _esp_layout.BIT["ammo"]
+    if opt_ammo_bar:
+        _layout_mask |= _esp_layout.BIT["ammo_bar"]
+    if opt_bomb_icon:
+        _layout_mask |= _esp_layout.BIT["bomb"]
+    if opt_scoped:
+        _layout_mask |= _esp_layout.BIT["scoped"]
+    _esp_plan = _esp_layout.get_plan(_layout_raw, _layout_mask)
 
     # Цвета: базовая окраска по отношению к локальному игроку + кастомы
     enemy_col = _col(Options.get("Enemy_color", "#FF6A5A"))
@@ -1580,6 +2390,12 @@ def ESP_Update(processHandle, clientBaseAddress, Options, Offsets, SharedBombSta
     tracer_custom_col = _col(Options.get("Tracer_color", "#FFD24D"))
     hpbar_custom = bool(Options.get("EnableHPBarCustomColor", False))
     hpbar_custom_col = _col(Options.get("HPBar_color", "#FF6A5A"))
+    # Полосы брони/патронов и иконка C4: обычные (без синхронизации) цвета
+    # фиксированные - синий и белый; с синхронизацией градиент по заполнению
+    # (functions/esp_palette.py). Иконка C4: фиксированный янтарный.
+    armor_bar_col = _col(_esp_palette.ARMOR_BAR_HEX)
+    ammo_bar_col = _col(_esp_palette.AMMO_BAR_HEX)
+    bomb_icon_col = "#FFB347"
     # Цвет костей, закрытых геометрией (частичный окрас скелета). Настройка
     # во вкладке "Цвета"; при отсутствии проверки видимости не используется.
     invis_bone_col = _col(Options.get("ESP_InvisibleBoneColor", "#6E7681"))
@@ -1634,6 +2450,12 @@ def ESP_Update(processHandle, clientBaseAddress, Options, Offsets, SharedBombSta
     except Exception:
         pass
 
+    # ===== Панель голосований (агрегаты, читает отдельный воркер) =====
+    try:
+        static_layer.render_votes(pme, Options, SharedRuntime)
+    except Exception:
+        pass
+
     # ===== Панель активных функций (v8.4) =====
     # Рисуется в том же статичном слое, что и зрители: мастер-хоткей
     # ToggleKey_EnableActiveList в HotkeyEngine.poll переключает
@@ -1645,149 +2467,10 @@ def ESP_Update(processHandle, clientBaseAddress, Options, Offsets, SharedBombSta
         pass
 
     # ===== NoScope-оверлей (крест) + кастомный прицел -> ВЕРХНИЙ слой =====
-    # Хелпер определяется здесь, а вызывается ПОСЛЕ цикла по целям (см. ниже)
-    # и в ветке view_matrix=None: pme.draw_* - immediate mode, рисует тот, кто
-    # вызвал позже. Раньше оба вызывались ДО цикла -> ESP (бокс/скелет/надписи)
-    # перекрывала центр экрана крестом/прицелом.
-    def _draw_center_top():
-        """Крест NoScope-оверлея + кастомный прицел поверх ESP.
-        Вызывается после цикла по целям и бомб-карты, а в ветке
-        view_matrix=None - вместо них: цикла нет, но крест/прицел
-        обязаны появиться в кадре.
-        Снятие скопа - целиком в fovchanger (там же гейт снайперок на снятие).
-        zoomed: m_bIsScoped ИЛИ 0<FOV<89."""
-        # ===== NoScope-оверлей (крест при снятом скопе): ТОЛЬКО рисование =====
-        try:
-            if bool(Options.get("EnableNoScopeOverlay", False)):
-                off = Offsets.offset
-                o_sc = getattr(off, "m_bIsScoped", 0)
-                # Живое состояние (павн/зум/оружие) - из кэша TTL 40 мс:
-                # раньше читалось каждый кадр (~6 чтений на КАДР).
-                _now_ns = time.time()
-                _c = _ns_live_cache
-                if (_now_ns - _c["ts"]) >= _LIVE_TTL:
-                    _c["ts"] = _now_ns
-                    _lp = 0
-                    try:
-                        _lp = memfuncs.ProcMemHandler.ReadPointer(
-                            processHandle, clientBaseAddress + off.dwLocalPlayerPawn)
-                    except Exception:
-                        _lp = 0
-                    _z = False
-                    if _lp and o_sc:
-                        try:
-                            _z = memfuncs.ProcMemHandler.ReadInt(processHandle, _lp + o_sc) == 1
-                        except Exception:
-                            _z = False
-                    if _lp and not _z:
-                        try:
-                            _cam = memfuncs.ProcMemHandler.ReadPointer(
-                                processHandle, _lp + off.m_pCameraServices)
-                            if _cam:
-                                _cf = memfuncs.ProcMemHandler.ReadInt(processHandle, _cam + off.m_iFOV)
-                                if 0 < _cf < 89:
-                                    _z = True
-                        except Exception:
-                            pass
-                    _w = None
-                    if _lp:
-                        try:
-                            _el = memfuncs.ProcMemHandler.ReadPointer(
-                                processHandle, clientBaseAddress + off.dwEntityList)
-                            if _el:
-                                _w = _read_active_weapon_idx(
-                                    processHandle, _el, _lp, off, noscopedot._get_schema())
-                        except Exception:
-                            _w = None
-                    _c["lp"] = _lp
-                    _c["zoomed"] = _z
-                    _c["widx"] = _w
-                zoomed = bool(_c["zoomed"])
-                lp = _c["lp"]
-
-                if lp:
-                    if o_sc:
-                        try:
-                            zoomed = memfuncs.ProcMemHandler.ReadInt(processHandle, lp + o_sc) == 1
-                        except Exception:
-                            zoomed = False
-
-                    if not zoomed:
-                        try:
-                            cam = memfuncs.ProcMemHandler.ReadPointer(processHandle, lp + off.m_pCameraServices)
-                            if cam:
-                                cf = memfuncs.ProcMemHandler.ReadInt(processHandle, cam + off.m_iFOV)
-                                if 0 < cf < 89:
-                                    zoomed = True
-                        except Exception:
-                            pass
-
-                # Гейт снайперок: крест - только с AWP/SSG08/SCAR-20/G3SG1 в
-                # руках. AUG/SG553 держат нативный скоуп - крест поверх него
-                # не нужен. Схема/список - единые источники (noscopedot), чтение
-                # - та же калиброванная композиция, что у Weapon Text. Сбой
-                # чтения -> крест off, нативный прицел остаётся чистым.
-                if zoomed:
-                    # Гейт снайперок - индекс оружия уже из кэша.
-                    _widx = _c["widx"]
-                    if _widx is None or _widx not in noscopedot.SNIPER_ITEM_IDS:
-                        zoomed = False
-
-                if zoomed:
-                    sw2, sh2 = globals.SCREEN_WIDTH, globals.SCREEN_HEIGHT
-                    # Цвет и толщина - общие для креста и круга (ТЗ 2026-10-08):
-                    # читаются на внешнем уровне ESP_Update (см. noscope_col).
-                    col = noscope_col
-                    thick = noscope_thick
-                    pme.draw_line(sw2 // 2, 0, sw2 // 2, sh2, color=col, thick=thick)
-                    pme.draw_line(0, sh2 // 2, sw2, sh2 // 2, color=col, thick=thick)
-                    # Круг - граница чёрного поля нативного скопа (как если бы
-                    # скоп не отключался). Замер скриншота юзера (1920x1080,
-                    # 2026-10-08): окно скопа - КРУГ, r = 432px = 0.4 * высота
-                    # экрана, центр = центр экрана (медианы по четвертям
-                    # 430-439, симметрия подтверждена). На других разрешениях
-                    # масштаб по высоте; если не совпадёт - скажет, добавим
-                    # слайдер радиуса. Замкнутая ломаная из draw_line, как
-                    # маркер смока в nosmoke: у raylib circle_lines нет thick.
-                    _r = sh2 * 0.4
-                    _cxx, _cyy = sw2 // 2, sh2 // 2
-                    _n = 64
-                    _px = [_cxx + _r * _m.cos(2.0 * _m.pi * i / _n) for i in range(_n)]
-                    _py = [_cyy + _r * _m.sin(2.0 * _m.pi * i / _n) for i in range(_n)]
-                    for _i in range(_n):
-                        _j = (_i + 1) % _n
-                        pme.draw_line(int(_px[_i]), int(_py[_i]),
-                                      int(_px[_j]), int(_py[_j]),
-                                      color=col, thick=thick)
-        except Exception:
-            pass
-
-        # Круг FOV аима: визуализация зоны аима (радиус = AimbotFOV, цвет = FOV_color).
-        # Гейт: EnableAimFovCircle (чекбокс во вкладке Aimbot).
-        try:
-            if bool(Options.get("EnableAimFovCircle", False)):
-                _af_r = int(float(Options.get("AimbotFOV", 75)))
-                _af_cx = globals.SCREEN_WIDTH // 2
-                _af_cy = globals.SCREEN_HEIGHT // 2
-                _af_col = _col(str(Options.get("FOV_color", "#FFFFFF") or "#FFFFFF"))
-                _af_n = 64
-                _af_px = [_af_cx + _af_r * _m.cos(2.0 * _m.pi * i / _af_n) for i in range(_af_n)]
-                _af_py = [_af_cy + _af_r * _m.sin(2.0 * _m.pi * i / _af_n) for i in range(_af_n)]
-                for _fi in range(_af_n):
-                    _fj = (_fi + 1) % _af_n
-                    pme.draw_line(int(_af_px[_fi]), int(_af_py[_fi]),
-                                  int(_af_px[_fj]), int(_af_py[_fj]),
-                                  color=_af_col, thick=2.0)
-        except Exception:
-            pass
-
-        # Кастомный прицел - центр поверх ESP (см. docstring). Оба центровые,
-        # состояния почти взаимоисключающие: прицел молчит в живом зуме.
-        try:
-            static_layer.render_crosshair(pme, processHandle, clientBaseAddress, Offsets, Options)
-        except Exception:
-            pass
-
+    # Хелпер _draw_center_top (на уровне модуля) вызывается ПОСЛЕ цикла по
+    # целям (см. ниже) и в ветке view_matrix=None: pme.draw_* - immediate
+    # mode, рисует тот, кто вызвал позже. Раньше оба вызывались ДО цикла ->
+    # ESP (бокс/скелет/надписи) перекрывала центр экрана крестом/прицелом.
     # Точка ноускопа: статичный слой (features/esp/static.py): параметры
     # (цвет/радиус/прозрачность) кэшируются, только наличие по таймеру.
     try:
@@ -1822,7 +2505,8 @@ def ESP_Update(processHandle, clientBaseAddress, Options, Offsets, SharedBombSta
     if view_matrix is None:
         # Цикла по целям не будет - центр-оверлеи рисуем здесь (см. NB выше),
         # иначе в этом кадре крест/прицел не появились бы вовсе.
-        _draw_center_top()
+        _draw_center_top(pme, Options, processHandle, clientBaseAddress,
+                         Offsets, noscope_col, noscope_thick)
         try:
             pme.end_drawing()
         except Exception:
@@ -1830,6 +2514,20 @@ def ESP_Update(processHandle, clientBaseAddress, Options, Offsets, SharedBombSta
         return
         
     screen_w, screen_h = globals.SCREEN_WIDTH, globals.SCREEN_HEIGHT
+
+    # Один проектор на кадр: матрица проверяется раз, точки -> кортежи (px, py)
+    # без Vector2 и без повторной валидации 4x4 на каждую точку.
+    _proj = calculations.make_projector(view_matrix, screen_w, screen_h)
+    if _proj is None:
+        # Матрица уже провалидирована выше; сюда попадаем только при
+        # неожиданном сбое - тогда ведём себя как при отсутствии матрицы.
+        _draw_center_top(pme, Options, processHandle, clientBaseAddress,
+                         Offsets, noscope_col, noscope_thick)
+        try:
+            pme.end_drawing()
+        except Exception:
+            pass
+        return
 
     try:
         if bool(Options.get("EnableNoSmoke", False)) and SharedRuntime is not None:
@@ -1844,7 +2542,7 @@ def ESP_Update(processHandle, clientBaseAddress, Options, Offsets, SharedBombSta
     # Замер: скорость чтений памяти (для оценки оптимизаций).
     global _read_stat_ts, _read_stat_prev
     try:
-        _now_r = time.time()
+        _now_r = time.monotonic()
         if _now_r - _read_stat_ts >= 5.0:
             _reads_now = int(getattr(memfuncs, "_READ_COUNT", 0))
             _rate = (_reads_now - _read_stat_prev) / max(0.001, _now_r - _read_stat_ts)
@@ -1853,7 +2551,7 @@ def ESP_Update(processHandle, clientBaseAddress, Options, Offsets, SharedBombSta
             _lp = globals.log_path("read_rate.log")
             if _lp:
                 with open(_lp, "a", encoding="utf-8") as _f:
-                    _f.write("t=%.1f reads/s=%.0f\n" % (_now_r, _rate))
+                    _f.write("t=%.1f reads/s=%.0f\n" % (time.time(), _rate))
     except Exception:
         pass
 
@@ -1880,13 +2578,13 @@ def ESP_Update(processHandle, clientBaseAddress, Options, Offsets, SharedBombSta
             # безопасна: снапшот обновляется десятки раз в секунду.
             if cull_far:
                 try:
-                    _s = calculations.world_to_screen(view_matrix, head)
+                    _s = _proj(head.x, head.y, head.z)
                 except Exception:
                     _s = None
-                if (_s is None or _s.x < -160 or _s.y < -160
-                        or _s.x > screen_w + 160 or _s.y > screen_h + 160):
+                if (_s is None or _s[0] < -160 or _s[1] < -160
+                        or _s[0] > screen_w + 160 or _s[1] > screen_h + 160):
                     continue
-            f_origin, f_head, f_bones, f_pelvis = _fresh_draw_data(
+            f_origin, f_head, f_bones, f_pelvis, f_shift = _fresh_draw_data(
                 processHandle, ent, o_fresh, need_fresh_bones)
             if f_origin is not None:
                 origin = f_origin
@@ -1896,11 +2594,19 @@ def ESP_Update(processHandle, clientBaseAddress, Options, Offsets, SharedBombSta
                 bones = f_bones
             if f_pelvis is not None:
                 pelvis = f_pelvis
+            # Сдвиг сглаживания применяется при проекции (кости/голова/таз
+            # из кэша - сырые; origin уже сдвинут в _fresh_draw_data).
+            if f_shift is not None:
+                _shx, _shy, _shz = f_shift.x, f_shift.y, f_shift.z
+            else:
+                _shx = _shy = _shz = 0.0
 
-            sh = calculations.world_to_screen(view_matrix, head)
-            sf = calculations.world_to_screen(view_matrix, origin)
-            bt = calculations.world_to_screen(
-                view_matrix, Vector3(origin.x, origin.y, origin.z + BOX_TOP_OFFSET))
+            try:
+                sh = _proj(head.x + _shx, head.y + _shy, head.z + _shz)
+                sf = _proj(origin.x, origin.y, origin.z)
+                bt = _proj(origin.x, origin.y, origin.z + BOX_TOP_OFFSET)
+            except Exception:
+                sh = sf = bt = None
 
             # Базовая окраска: противник/тиммейт (не T/CT)
             color_team = enemy_col if ent.is_enemy else teammate_col
@@ -1909,26 +2615,30 @@ def ESP_Update(processHandle, clientBaseAddress, Options, Offsets, SharedBombSta
             # противников. Крепление - кость 0 (таз).
             if opt_tracer:
                 tracer_w = pelvis if pelvis is not None else origin
-                tp = calculations.world_to_screen(view_matrix, tracer_w)
+                try:
+                    tp = _proj(tracer_w.x + _shx, tracer_w.y + _shy,
+                              tracer_w.z + _shz)
+                except Exception:
+                    tp = None
                 if tp is not None:
                     tcol = tracer_custom_col if tracer_custom else color_team
-                    pme.draw_line(screen_w // 2, screen_h, tp.x, tp.y,
+                    pme.draw_line(screen_w // 2, screen_h, tp[0], tp[1],
                                   color=tcol, thick=tracer_thick)
 
             if sh is None or sf is None or bt is None:
                 continue
-            if sh.x <= -1 or sf.y <= -1 or sh.x >= screen_w or sh.y >= screen_h:
+            shx, shy = sh
+            sfx, sfy = sf
+            btx, bty = bt
+            if shx <= -1 or sfy <= -1 or shx >= screen_w or shy >= screen_h:
                 continue
 
-            box_h = sf.y - bt.y
-            rect_left = sf.x - box_h / 4
-            rect_top = bt.y
+            box_h = sfy - bty
+            rect_left = sfx - box_h / 4
+            rect_top = bty
             rect_w = box_h / 2
             rect_h = box_h
             rect_right = rect_left + rect_w
-
-            info_x = rect_right + 12
-            info_y = rect_top + 4
 
             # Белая окраска невидимых - только для командного варианта:
             # явно заданный "свой цвет" бокса сильнее.
@@ -1944,39 +2654,176 @@ def ESP_Update(processHandle, clientBaseAddress, Options, Offsets, SharedBombSta
                          color=(box_custom_col if box_custom else color_team),
                          thickness_scale=box_scale)
 
-            info_cursor = info_y
+            # Раскладка ESP (редактор положения): план на кадр готов выше;
+            # здесь только размеры строк этой сущности и позиции слотов.
+            if _esp_plan.active:
+                _elsizes = {}
+                _ntxt = ent.name.strip() if (opt_name and ent.name) else ""
+                _armor = int(getattr(ent, "armor", 0) or 0)
+                _clip = int(getattr(ent, "ammo_clip", -1))
+                _amax = int(getattr(ent, "ammo_max", 0) or 0)
+                _ares = int(getattr(ent, "ammo_reserve", 0) or 0)
+                _has_bomb = bool(getattr(ent, "has_bomb", False))
+                _is_scoped = bool(getattr(ent, "is_scoped", False))
+                # Строки форматируются один раз на цель/кадр: для ширины
+                # слота и для отрисовки (раньше - дважды).
+                _dist_txt = ("%.1fm" % ent.dist) if opt_distance else ""
+                _hp_txt = ("HP: %d" % hp_int) if opt_health_text else ""
+                _armor_txt = ("AR: %d" % _armor) if opt_armor_text else ""
+                _ammo_txt = (("AMMO: %d / %d" % (_clip, _ares))
+                             if (opt_ammo_text and _clip >= 0) else "")
+                if _ntxt:
+                    _elsizes["name"] = (
+                        _esp_layout.text_width(_ntxt, _esp_font_px),
+                        _esp_row_h)
+                if opt_weapon and ent.weapon:
+                    _elsizes["weapon"] = (_esp_icon_w, _esp_icon_h)
+                if opt_distance:
+                    _elsizes["distance"] = (
+                        _esp_layout.text_width(_dist_txt, _esp_font_px),
+                        _esp_row_h)
+                if opt_health_text:
+                    _elsizes["health_text"] = (
+                        _esp_layout.text_width(_hp_txt, _esp_font_px),
+                        _esp_row_h)
+                if opt_armor_text:
+                    _elsizes["armor_text"] = (
+                        _esp_layout.text_width(_armor_txt, _esp_font_px),
+                        _esp_row_h)
+                if opt_ammo_text and _clip >= 0:
+                    _elsizes["ammo"] = (
+                        _esp_layout.text_width(_ammo_txt, _esp_font_px),
+                        _esp_row_h)
+                if opt_bomb_icon and _has_bomb:
+                    _elsizes["bomb"] = (_esp_icon_w, _esp_icon_h)
+                if opt_scoped and _is_scoped:
+                    _elsizes["scoped"] = (_esp_icon_w, _esp_icon_h)
+                _bt = _esp_layout.bar_thickness(rect_h, bar_scale)
+                _bar_on = (
+                    ("health_bar", bool(opt_health_bar)),
+                    ("armor_bar", bool(opt_armor_bar)),
+                    ("ammo_bar", bool(opt_ammo_bar and _clip >= 0)),
+                )
+                for _bar_id, _on in _bar_on:
+                    if _on:
+                        _bs = _esp_plan.side.get(_bar_id, "left")
+                        _elsizes[_bar_id] = _esp_layout.bar_size(
+                            _bs, rect_w, rect_h, _bt)
+                _elpos = _esp_layout.resolve_positions(
+                    rect_left, rect_top, rect_w, rect_h,
+                    _esp_plan, _elsizes, _layout_gap, _layout_offset)
 
-            if opt_name and ent.name:
-                draw_name(ent.name.strip(), info_x, info_cursor, color="#E8F1FF")
-                info_cursor += 14
+                _p = _elpos.get("name")
+                if _p is not None:
+                    draw_name(_ntxt, _p[0], _p[1], color="#E8F1FF",
+                              font_size=_esp_font_px)
 
-            if opt_weapon and ent.weapon:
-                draw_weapon(ent.weapon, info_x, info_cursor, color="#D9C9FF")
-                info_cursor += 14
+                _p = _elpos.get("weapon")
+                if _p is not None:
+                    if not draw_weapon_icon(ent.weapon, _p[0], _p[1],
+                                            height=_p[3] or _esp_icon_h,
+                                            width=_p[2]):
+                        # Кэш иконок ещё не готов - прежний текст названия.
+                        draw_weapon(_WEAPON_ICON_TEXT.get(ent.weapon, ""),
+                                    _p[0], _p[1], color="#D9C9FF",
+                                    font_size=_esp_font_px)
 
-            if opt_distance:
-                draw_distance(info_x, info_cursor, ent.dist, color="#A4B0C3")
-                info_cursor += 14
+                _p = _elpos.get("distance")
+                if _p is not None:
+                    draw_distance(_p[0], _p[1], ent.dist, color="#A4B0C3",
+                                  font_size=_esp_font_px, text=_dist_txt)
 
-            if opt_health_text:
-                draw_health_text(info_x, info_cursor, ent.health, color="#82FFAE")
+                _p = _elpos.get("health_text")
+                if _p is not None:
+                    draw_health_text(_p[0], _p[1], ent.health,
+                                     color="#82FFAE",
+                                     font_size=_esp_font_px, text=_hp_txt)
 
-            if opt_health_bar:
-                # Иерархия: sync_bar (по HP) > свой цвет > командная окраска
-                bar_team = hpbar_custom_col if (hpbar_custom and not sync_bar) else color_team
-                draw_health_bar(ent.health, rect_left, rect_top, rect_h,
-                                thickness_scale=bar_scale, use_health_color=sync_bar,
-                                team_color=bar_team,
-                                color_from_hex=hp_hex)
+                _p = _elpos.get("armor_text")
+                if _p is not None:
+                    draw_armor_text(_p[0], _p[1], _armor, color="#8FD3FF",
+                                    font_size=_esp_font_px, text=_armor_txt)
+
+                _p = _elpos.get("ammo")
+                if _p is not None and _clip >= 0:
+                    draw_ammo_text(_p[0], _p[1], _clip, _ares,
+                                   color="#FFD98A",
+                                   font_size=_esp_font_px, text=_ammo_txt)
+
+                _p = _elpos.get("bomb")
+                if _p is not None and _has_bomb:
+                    draw_weapon_icon("c4", _p[0], _p[1],
+                                     height=_p[3] or _esp_icon_h,
+                                     width=_p[2], tint=bomb_icon_col)
+
+                _p = _elpos.get("scoped")
+                if _p is not None and _is_scoped:
+                    draw_scoped_icon(_p[0], _p[1],
+                                     width=_p[2],
+                                     height=_p[3] or _esp_icon_h,
+                                     color=color_team)
+
+                _p = _elpos.get("health_bar")
+                if _p is not None:
+                    # Иерархия: sync_bar (по HP) > свой цвет > командная окраска
+                    bar_team = (hpbar_custom_col
+                                if (hpbar_custom and not sync_bar) else color_team)
+                    _hbside = _esp_plan.side.get("health_bar", "left")
+                    draw_health_bar_rect(
+                        ent.health, _p[0], _p[1], _p[2], _p[3],
+                        vertical=(_hbside in ("left", "right")),
+                        use_health_color=sync_bar, team_color=bar_team,
+                        color_from_hex=hp_hex)
+
+                _p = _elpos.get("armor_bar")
+                if _p is not None:
+                    _abs = _esp_plan.side.get("armor_bar", "left")
+                    # Синхронизация: тёмно-синий -> ярко-голубой по броне
+                    # (шаг 1% - кэш цветов ограничен ~101 записью).
+                    if sync_armor:
+                        _afrac = int(round(max(0.0, min(1.0, _armor / 100.0))
+                                           * 100)) / 100.0
+                        _ab_fill = _col(_esp_palette.armor_bar_hex(_afrac))
+                    else:
+                        _ab_fill = armor_bar_col
+                    draw_stat_bar_rect(
+                        _armor, 100, _p[0], _p[1], _p[2], _p[3],
+                        vertical=(_abs in ("left", "right")),
+                        fill_color=_ab_fill)
+
+                _p = _elpos.get("ammo_bar")
+                if _p is not None and _clip >= 0:
+                    _ams = _esp_plan.side.get("ammo_bar", "left")
+                    # Синхронизация: тёмно-серый -> белый по боезапасу.
+                    _amax_eff = _amax or max(_clip, 1)
+                    if sync_ammo:
+                        _mfrac = int(round(max(0.0, min(
+                            1.0, float(_clip) / float(_amax_eff)))
+                            * 100)) / 100.0
+                        _am_fill = _col(_esp_palette.ammo_bar_hex(_mfrac))
+                    else:
+                        _am_fill = ammo_bar_col
+                    draw_stat_bar_rect(
+                        _clip, _amax_eff,
+                        _p[0], _p[1], _p[2], _p[3],
+                        vertical=(_ams in ("left", "right")),
+                        fill_color=_am_fill)
 
             if opt_skeleton and bones:
                 # Свежие кости проходят тот же фильтр мусора, что и снапшот
-                bones = _filter_skeleton(bones, origin, head)
+                bones = _filter_skeleton(bones, origin, head, f_shift)
                 if not bones:
                     continue
                 bones2d = {}
                 for bn, wp in bones.items():
-                    b2d = calculations.world_to_screen(view_matrix, wp)
+                    try:
+                        b2d = _proj(wp.x + _shx, wp.y + _shy, wp.z + _shz)
+                    except Exception:
+                        try:
+                            b2d = _proj(wp[0] + _shx, wp[1] + _shy,
+                                        wp[2] + _shz)
+                        except Exception:
+                            b2d = None
                     if b2d is None:
                         continue
                     bones2d[bn] = b2d
@@ -1990,17 +2837,19 @@ def ESP_Update(processHandle, clientBaseAddress, Options, Offsets, SharedBombSta
                 bone_vis = getattr(ent, "bone_vis", None)
                 draw_skeleton(bones2d, boneConnections, color=skel_col,
                               thickness=sk_thick, joint_radius=sk_radius,
-                              bone_visible=bone_vis, dim_color=invis_bone_col)
+                              bone_visible=bone_vis, dim_color=invis_bone_col,
+                              skeleton_size=rect_h)
 
                 if "head" in bones2d:
                     hp2d = bones2d["head"]
+                    hp2x, hp2y = hp2d[0], hp2d[1]
                     head_col = skel_col
                     if bone_vis is not None and not bone_vis.get("head", True):
                         head_col = invis_bone_col
-                    if hp2d.x >= 0 and hp2d.y >= 0:
+                    if hp2x >= 0 and hp2y >= 0:
                         head_r = max(2.0, rect_h * 0.085)
                         hw = head_r * 0.75
-                        pts = [(hp2d.x + cx * hw, hp2d.y + cy * head_r)
+                        pts = [(hp2x + cx * hw, hp2y + cy * head_r)
                                for (cx, cy) in _ELLIPSE_UNIT]
                         for k in range(_ELLIPSE_STEPS):
                             a = pts[k]
@@ -2010,19 +2859,74 @@ def ESP_Update(processHandle, clientBaseAddress, Options, Offsets, SharedBombSta
         except Exception:
             continue
 
+    # C4 на земле / заложенная: иконка в мире по проекции позиции сущности
+    # (скан и кэш - в потоке-ридере, см. _scan_ground_c4).
+    if opt_bomb_ground:
+        try:
+            _gc = _ground_c4_cache
+            _gc_pos = _gc.get("pos")
+            _gc_ts = float(_gc.get("ts") or 0.0)
+            if (_gc_pos is not None
+                    and (time.monotonic() - _gc_ts) < 1.0):
+                _gp = _proj(_gc_pos[0], _gc_pos[1], _gc_pos[2])
+                if (_gp is not None
+                        and -64 <= _gp[0] <= screen_w + 64
+                        and -64 <= _gp[1] <= screen_h + 64):
+                    _gh = _world_icon_px(view_matrix, _gc_pos)
+                    _gw = _gh * (_esp_layout.ICON_W / _esp_layout.ICON_H)
+                    if not draw_weapon_icon(
+                            "c4", _gp[0] - _gw * 0.5,
+                            _gp[1] - _gh * 0.5,
+                            height=_gh, width=_gw,
+                            tint=bomb_icon_col):
+                        pme.draw_circle(int(_gp[0]), int(_gp[1]), 3,
+                                        color=_col(bomb_icon_col))
+        except Exception:
+            pass
+
     try:
         if Options.get("EnableESPBombTimer", False) and SharedBombState is not None:
-            draw_bomb_status_card(
-                planted=getattr(SharedBombState, "bombPlanted", False),
-                time_left=getattr(SharedBombState, "bombTimeLeft", -1),
-                total_time=getattr(SharedBombState, "bombTimeTotal", 40) or 40,
-                defusing=bool(getattr(SharedBombState, "bombBeingDefused", False)),
-                defuse_left=getattr(SharedBombState, "bombDefuseLeft", None),
-                defuse_total=getattr(SharedBombState, "bombDefuseTotal", None),
-                defuse_impossible=bool(getattr(SharedBombState, "bombDefuseImpossible", False)),
-                pos_x_pct=Options.get("BombTimerPosX", 2),
-                pos_y_pct=Options.get("BombTimerPosY", 33),
-            )
+            # Свежесть состояния: воркер бомбы отмечается каждый тик. Если
+            # отметки нет дольше 2 с (процесс умер/повис), любые значения в
+            # общем состоянии - прошлый раунд; показываем "Безопасно", а не
+            # закладку/таймер, которых уже нет.
+            _now_bf = time.time()
+            try:
+                if _now_bf - _bomb_fresh_cache["ts"] >= _BOMB_FRESH_TTL:
+                    _bomb_ts = getattr(SharedBombState, "bombWorkerTs", None)
+                    _bomb_fresh_cache["ts"] = _now_bf
+                    _bomb_fresh_cache["fresh"] = bool(
+                        _bomb_ts is not None
+                        and (_now_bf - float(_bomb_ts)) < 2.0)
+                _bomb_fresh = _bomb_fresh_cache["fresh"]
+            except Exception:
+                _bomb_fresh = False
+            _bomb_planted = bool(getattr(SharedBombState, "bombPlanted", False)) and _bomb_fresh
+            _bomb_planting = bool(getattr(SharedBombState, "bombPlanting", False)) and _bomb_fresh
+            # Пассивное отображение (галочка "Показывать всегда" во вкладке
+            # «Оверлей»): без него карточка в покое скрыта и появляется только
+            # по событию - идёт закладка или бомба уже стоит (дефьюз/таймер).
+            _bomb_idle_skip = (
+                not bool(Options.get("BombTimerAlways", True))
+                and not (_bomb_planted or _bomb_planting))
+            if not _bomb_idle_skip:
+                draw_bomb_status_card(
+                    planted=_bomb_planted,
+                    time_left=(getattr(SharedBombState, "bombTimeLeft", -1)
+                               if _bomb_fresh else -1),
+                    total_time=getattr(SharedBombState, "bombTimeTotal", 40) or 40,
+                    defusing=bool(getattr(SharedBombState, "bombBeingDefused", False)) and _bomb_fresh,
+                    defuse_left=getattr(SharedBombState, "bombDefuseLeft", None),
+                    defuse_total=getattr(SharedBombState, "bombDefuseTotal", None),
+                    defuse_impossible=bool(getattr(SharedBombState, "bombDefuseImpossible", False)),
+                    pos_x_pct=Options.get("BombTimerPosX", 2),
+                    pos_y_pct=Options.get("BombTimerPosY", 33),
+                    bg_opacity=Options.get("OverlayBgOpacity", 92),
+                    text_opacity=Options.get("OverlayTextOpacity", 100),
+                    planting=_bomb_planting,
+                    plant_left=getattr(SharedBombState, "bombPlantTimeLeft", -1.0),
+                    plant_total=getattr(SharedBombState, "bombPlantTimeTotal", 3.0),
+                )
     except Exception:
         pass
 
@@ -2036,7 +2940,7 @@ def ESP_Update(processHandle, clientBaseAddress, Options, Offsets, SharedBombSta
           try:
             _radar_local_origin = None
             _radar_local_yaw = 0.0
-            _now_cache = time.time()
+            _now_cache = time.monotonic()
             _cached_pos = _radar_pos_cache
             if (_now_cache - _cached_pos["ts"]) < _RADAR_POS_TTL:
                 # Свежая позиция/угол из кэша - память не трогаем.
@@ -2108,9 +3012,28 @@ def ESP_Update(processHandle, clientBaseAddress, Options, Offsets, SharedBombSta
                         _cam_pos = None
                         _cam_yaw = None
                 _use_cam = False
+                # У трупа позиция и углы замирают в точке смерти, а живой
+                # спектатор смотрит иначе. Поэтому lifeState нужен ДО решения
+                # о камере, а не только внутри самопроверки.
+                _life = 0
+                try:
+                    if _lp:
+                        _life = memfuncs.ProcMemHandler.ReadInt(
+                            processHandle, _lp + _off.m_lifeState)
+                except Exception:
+                    _life = 0
+                _dead = bool(_lp) and _life != LIFESTATE_ALIVE
                 if _cam_pos is not None:
                     if _cam_origin_ok:
                         _use_cam = True
+                    elif _dead:
+                        # После смерти камера - единственный источник реального
+                        # взгляда (dwViewAngles и павн остаются на моменте
+                        # смерти). Сверять не с чем, но мусорную матрицу
+                        # отсекаем по правдоподобности позиции.
+                        if (abs(_cam_pos.x) + abs(_cam_pos.y)
+                                + abs(_cam_pos.z)) > 1.0:
+                            _use_cam = True
                     elif _pawn_origin is not None and _yaw_dw is not None:
                         # Сверяем камеру с живым игроком (после смерти павн -
                         # труп, сверять не с чем). Ожидаемая позиция камеры =
@@ -2118,12 +3041,7 @@ def ESP_Update(processHandle, clientBaseAddress, Options, Offsets, SharedBombSta
                         # Порог 150 юнитов: раньше был 1000 - он пропускал ошибку
                         # в ~530 юнитов (оси матрицы не ортонормированы), и радар
                         # уезжал вместе с "камерой".
-                        try:
-                            _life = memfuncs.ProcMemHandler.ReadInt(
-                                processHandle, _lp + _off.m_lifeState)
-                        except Exception:
-                            _life = 0
-                        if _life == LIFESTATE_ALIVE:
+                        if not _dead:
                             _exp = list(_pawn_origin)
                             try:
                                 _vo0 = memfuncs.ProcMemHandler.ReadVec(
@@ -2162,6 +3080,9 @@ def ESP_Update(processHandle, clientBaseAddress, Options, Offsets, SharedBombSta
                     _radar_local_origin = (_cam_pos.x, _cam_pos.y, _cam_pos.z)
                     if _cam_yaw is not None:
                         _radar_local_yaw = _cam_yaw
+                    _radar_pos_cache["ts"] = _now_cache
+                    _radar_pos_cache["origin"] = _radar_local_origin
+                    _radar_pos_cache["yaw"] = _radar_local_yaw
                 elif _pawn_origin is not None:
                     _radar_local_origin = _pawn_origin
                     _radar_pos_cache["ts"] = _now_cache
@@ -2172,11 +3093,10 @@ def ESP_Update(processHandle, clientBaseAddress, Options, Offsets, SharedBombSta
             except Exception:
                 pass
             import features.radar as _radar_mod
-            try:
-                with _snap_lock:
-                    _radar_ents = list(_snapshot) if _snapshot is not None else []
-            except Exception:
-                _radar_ents = []
+            # Снапшот этого кадра уже в ents (взят под lock в начале кадра);
+            # _snapshot заменяется целиком, а не мутируется, поэтому повторный
+            # list(_snapshot) под локом не нужен - render_radar сам копирует.
+            _radar_ents = ents
             # Радар в лобби выключен. Проверка НЕ по "есть ли пешка" (в лобби пешка
             # есть, с HP и углами) - а по карте: в лобби карта не загружена, значит
             # нет ни картинки карты, ни локальной позиции в её системе координат.
@@ -2187,33 +3107,35 @@ def ESP_Update(processHandle, clientBaseAddress, Options, Offsets, SharedBombSta
                                         local_yaw=_radar_local_yaw)
             # Журнал состояния радара (раз в 5 с): что радар реально видит -
             # чтобы следующая жалоба была с фактами, а не с догадками.
-            _ns_state = {}
-            try:
-                _off2 = Offsets.offset
-                _lp2 = memfuncs.ProcMemHandler.ReadPointer(
-                    processHandle, clientBaseAddress + _off2.dwLocalPlayerPawn)
-                if _lp2:
-                    _cam2 = memfuncs.ProcMemHandler.ReadPointer(
-                        processHandle, _lp2 + _off2.m_pCameraServices)
-                    if _cam2:
-                        _ns_state["fov"] = memfuncs.ProcMemHandler.ReadInt(
-                            processHandle, _cam2 + _off2.m_iFOV)
-                    _ns_state["scoped"] = bool(memfuncs.ProcMemHandler.ReadInt(
-                        processHandle, _lp2 + _off2.m_bIsScoped))
-                    _el2 = memfuncs.ProcMemHandler.ReadPointer(
-                        processHandle, clientBaseAddress + _off2.dwEntityList)
-                    if _el2:
-                        try:
-                            from features import noscopedot as _nsd
-                            _ns_state["weapon"] = _read_active_weapon_idx(
-                                processHandle, _el2, _lp2, _off2, _nsd._get_schema())
-                        except Exception:
-                            pass
-            except Exception:
-                pass
-            _now = time.time()
+            # Чтения для журнала (lp, camera services, FOV, scoped, entity
+            # list, активное оружие) - только в момент записи, не каждый кадр.
+            _now = time.monotonic()
             if _now - _radar_mod._state_log_ts > 5.0:
                 _radar_mod._state_log_ts = _now
+                _ns_state = {}
+                try:
+                    _off2 = Offsets.offset
+                    _lp2 = memfuncs.ProcMemHandler.ReadPointer(
+                        processHandle, clientBaseAddress + _off2.dwLocalPlayerPawn)
+                    if _lp2:
+                        _cam2 = memfuncs.ProcMemHandler.ReadPointer(
+                            processHandle, _lp2 + _off2.m_pCameraServices)
+                        if _cam2:
+                            _ns_state["fov"] = memfuncs.ProcMemHandler.ReadInt(
+                                processHandle, _cam2 + _off2.m_iFOV)
+                        _ns_state["scoped"] = bool(memfuncs.ProcMemHandler.ReadInt(
+                            processHandle, _lp2 + _off2.m_bIsScoped))
+                        _el2 = memfuncs.ProcMemHandler.ReadPointer(
+                            processHandle, clientBaseAddress + _off2.dwEntityList)
+                        if _el2:
+                            try:
+                                from features import noscopedot as _nsd
+                                _ns_state["weapon"] = _read_active_weapon_idx(
+                                    processHandle, _el2, _lp2, _off2, _nsd._get_schema())
+                            except Exception:
+                                pass
+                except Exception:
+                    pass
                 try:
                     import json as _json
                     import os as _os
@@ -2244,10 +3166,33 @@ def ESP_Update(processHandle, clientBaseAddress, Options, Offsets, SharedBombSta
 
     _esp_dbg_section("radar", _dbg_radar0)   # [ESP-LAG-DBG] блок радара
 
+    # ===== Помощник гранат (v9): дуга броска + точка приземления =====
+    # Отдельный модуль, читает память сам; вызывается внутри begin/end_drawing
+    # и не зависит от настроек ESP. Ошибки не должны ломать кадр.
+    _dbg_grenade0 = _esp_dbg_t()             # [ESP-LAG-DBG]
+    try:
+        _gh_on = bool(Options.get("EnableGrenadeHelper", False))
+    except Exception:
+        _gh_on = False
+    if _gh_on:
+        try:
+            import features.grenade_helper as _gh
+            _gh._diag("flag=%s" % _gh_on, "flag", 1.0)
+            _gh.render(pme, Options, processHandle, clientBaseAddress, Offsets,
+                       Runtime=SharedRuntime)
+        except Exception as _gh_err:
+            try:
+                import features.grenade_helper as _gh
+                _gh._diag("render FAIL %r" % (_gh_err,), "fail", 1.0)
+            except Exception:
+                pass
+    _esp_dbg_section("grenade", _dbg_grenade0)   # [ESP-LAG-DBG]
+
     # Центр-оверлеи (крест NoScope + кастомный прицел) - ПОСЛЕДНИМИ:
     # поверх ESP (боксы/скелет/надписи), маркеров смоков и бомб-карты.
     # См. docstring _draw_center_top и NB у чтения view_matrix.
-    _draw_center_top()
+    _draw_center_top(pme, Options, processHandle, clientBaseAddress,
+                     Offsets, noscope_col, noscope_thick)
 
     # Временная диагностика плавности (см. _draw_diag; нужен файл esp_diag.on).
     _draw_diag()

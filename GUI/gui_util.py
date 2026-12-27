@@ -1,7 +1,6 @@
 import ctypes
-import ctypes.wintypes  # ОБЯЗАТЕЛЬНО явно: ctypes.wintypes не подгружается
-                        # сам с ctypes - раньше работало только случайно,
-                        # пока какой-то из импортов main тянул подмодуль
+# ОБЯЗАТЕЛЬНО явно: ctypes.wintypes не подгружается сам с ctypes - раньше работало только…
+import ctypes.wintypes
 import win32gui, win32con
 
 from functions import logutil
@@ -58,52 +57,6 @@ def toggle_dpg():
     return True
 
 
-def show_dpg():
-    """Показать окно настроек и вывести его на передний план.
-
-    Окно скрыто из панели задач (WS_EX_TOOLWINDOW), поэтому открыть его
-    можно только хоткеем (Hotkey_OpenMenu). Вызывается из главного процесса
-    (окно живёт в процессе GUI) - ShowWindow/SetForegroundWindow работают
-    между процессами."""
-    global HIDDEN
-    global STREAMPROOF
-    hwnd = win32gui.FindWindow(None, "NERON")
-    if not hwnd:
-        return False
-    try:
-        win32gui.ShowWindow(hwnd, win32con.SW_SHOW)
-    except Exception:
-        pass
-    if STREAMPROOF:
-        try:
-            SetWindowDisplayAffinity(hwnd, WDA_NONE)
-            SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE)
-        except Exception:
-            pass
-    HIDDEN = False
-    try:
-        win32gui.SetForegroundWindow(hwnd)
-    except Exception:
-        pass
-    return True
-
-
-def hide_dpg():
-    global HIDDEN
-    global STREAMPROOF
-    hwnd = win32gui.FindWindow(None, "NERON")
-    if not hwnd:
-        return
-    if HIDDEN:
-        win32gui.ShowWindow(hwnd, win32con.SW_SHOW)
-        if STREAMPROOF:
-            SetWindowDisplayAffinity(hwnd, WDA_NONE)
-            SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE)
-        HIDDEN = False
-    elif not HIDDEN:
-        win32gui.ShowWindow(hwnd, win32con.SW_HIDE)
-        HIDDEN = True
-
 def streamproof_toggle():
     global STREAMPROOF
     hwnd1 = win32gui.FindWindow(None, "NERON")
@@ -114,15 +67,23 @@ def streamproof_toggle():
         return
     if STREAMPROOF:
         logutil.info("STREAMPROOF OFF")
-        if hwnd1:
-            SetWindowDisplayAffinity(hwnd1, WDA_NONE)
-        if hwnd2:
-            SetWindowDisplayAffinity(hwnd2, WDA_NONE)
+        # SetWindowDisplayAffinity через ctypes возвращает 0 при ошибке, но оборачиваем вызовы на случай
+        # исключения (хоткей идёт из потока keyboard - необработанное исключение там…
+        for h in (hwnd1, hwnd2):
+            if not h:
+                continue
+            try:
+                SetWindowDisplayAffinity(h, WDA_NONE)
+            except Exception as e:
+                logutil.debug(f"[streamproof] OFF hwnd={h}: {e}")
         STREAMPROOF = False
     elif not STREAMPROOF:
         logutil.info("STREAMPROOF ON")
-        if hwnd1:
-            SetWindowDisplayAffinity(hwnd1, WDA_EXCLUDEFROMCAPTURE)
-        if hwnd2:
-            SetWindowDisplayAffinity(hwnd2, WDA_EXCLUDEFROMCAPTURE)
+        for h in (hwnd1, hwnd2):
+            if not h:
+                continue
+            try:
+                SetWindowDisplayAffinity(h, WDA_EXCLUDEFROMCAPTURE)
+            except Exception as e:
+                logutil.debug(f"[streamproof] ON hwnd={h}: {e}")
         STREAMPROOF = True

@@ -8,12 +8,8 @@ from features import spectator as _spec
 from features.bvh.map_loader import LOADER
 
 
-# ----------------------------------------------------------------------------
-# Кэш карты (конвексная оболочка геометрии + границы). Считается один раз на
-# конкретный BVH; при смене карты (новый LOADER.bvh) пересчитывается.
-# ----------------------------------------------------------------------------
-# (hull/bounds кэш перенесён на сам объект BVH - см. _map_hull_and_bounds; модульный dict убран)
-# (hull/bounds кэш перенесён на сам объект BVH - см. _map_hull_and_bounds; модульный dict убран)
+# Кэш карты (конвексная оболочка геометрии + границы). Считается один раз на конкретный BVH; при
+# смене карты (новый LOADER.bvh) пересчитывается.
 
 # Цвета по командам (как в игре): CT - синий, T - оранжевый.
 _TEAM_COLORS = {
@@ -25,12 +21,8 @@ _TEAMMATE_COLOR = "#FFFFFF"   # тиммейты - белым (по требов
 _ENEMY_FALLBACK = "#FF5A5A"
 _VIEW_RADIUS_UNITS = 900.0   # базовый радиус обзорного радара при zoom=1
 
-# Повторный discovery (поиск имени карты из процесса +
-# VPK) при отсутствующем BVH: не каждый кадр рендер-потока,
-# а не чаще раза в 2 c. main.py тикает ensure_map_loaded() сам раз в 5 c,
-# а пеек в начале _try_load_bvh дешевый — публикация фонового
-# воркера подхваливается без дополнительных чтений Pymem
-# (~200 RPM/sek спам при 60 FPS было без васополного смысла до discovery).
+# Повторный discovery (поиск имени карты из процесса + VPK) при отсутствующем BVH: не каждый кадр
+# рендер-потока, а не чаще раза в 2 c. main.py тикает ensure_map_loaded() сам раз в 5…
 _DISCOVERY_RETRY_SECS = 2.0
 _last_discovery_probe = 0.0
 
@@ -40,9 +32,8 @@ def _try_load_bvh():
     try:
         if getattr(LOADER, "bvh", None) is not None:
             return LOADER.bvh
-        # Без BVH: повторный discovery — не чаще раза в
-        # _DISCOVERY_RETRY_SECS (самовостановление после смены карты / докачки контента),
-        # а не каждый кадр рендера.
+        # Без BVH: повторный discovery — не чаще раза в _DISCOVERY_RETRY_SECS (самовостановление после
+        # смены карты / докачки контента), а не каждый кадр рендера.
         now = time.time()
         if now - _last_discovery_probe < _DISCOVERY_RETRY_SECS:
             return None
@@ -57,10 +48,8 @@ def _try_load_bvh():
         except Exception:
             pass
         try:
-            # Только имя карты. БЕЗ load_map(): распаковка BVH-pickle
-            # (11-45 МБ) держит GIL на секунды - оверлей встаёт, а выход
-            # приложения задерживается на 10-30 c. Геометрию поднимает
-            # загрузчик сам, когда она реально нужна (триггер/BVH-проверка).
+            # Только имя карты. БЕЗ load_map(): распаковка BVH-pickle (11-45 МБ) держит GIL на секунды -
+            # оверлей встаёт, а выход приложения задерживается на 10-30 c.
             LOADER.get_map_name_from_process()
         except Exception:
             pass
@@ -102,12 +91,8 @@ def _map_hull_and_bounds():
     tris = getattr(bvh, "triangles", [])
     n = len(tris)
 
-    # Ограниченная (bounded) выборка треугольников -> O(MAX_HULL_TRIS)
-    # независимо от размера карты: оверлей-поток больше НЕ блокируется на
-    # ~секунды при смене карты (старый код проходил по ВСЕМ ~8.5M вершин
-    # de_inferno). Минимум/максимум X/Y и convex-hull строятся ИЗ ЭТОЙ
-    # ЖЕ выборки - то есть радар рисует реальный силуэт карты (а не
-    # прямоугольник grid-AABB, как при ошибочной версии фикса).
+    # Ограниченная (bounded) выборка треугольников -> O(MAX_HULL_TRIS) независимо от размера карты:
+    # оверлей-поток больше НЕ блокируется на ~секунды при смене карты (старый код проходил…
     MAX_HULL_TRIS = 12000
     step = max(1, n // MAX_HULL_TRIS) if n else 1
     pts = []
@@ -150,7 +135,7 @@ def _map_hull_and_bounds():
     return hull, bounds
 
 
-# ==================== ЦВЕТ: как у glow (те же цвета, что в игре) ============
+# --- ЦВЕТ: как у glow (те же цвета, что в игре) ---
 def _rgb_to_hex(r, g, b):
     """(0..1, 0..1, 0..1) -> '#RRGGBB'."""
     try:
@@ -264,20 +249,23 @@ def _draw_arrow(pme, x, y, dx, dy, col, length=10.0, half=4.0):
     рисует (вызов проходит без ошибки, но на экране ничего нет) - проверено
     на живом оверлее. Контур треугольника из draw_line рисуется всегда."""
     try:
-        ex = x + dx * length
-        ey = y + dy * length
-        bx = x - dx * half * 0.6
-        by = y - dy * half * 0.6
+        # Центрируем треугольник на (x, y): раньше основание было в позиции, а остриё на length впереди -
+        # маркер уезжал вперёд от фактической точки.
+        hx, hy = dx * length * 0.5, dy * length * 0.5
+        ex = x + hx
+        ey = y + hy
+        bx = x - hx
+        by = y - hy
         px, py = -dy, dx            # перпендикуляр к направлению
         a1x, a1y = bx + px * half, by + py * half
         a2x, a2y = bx - px * half, by - py * half
-        pme.draw_line(int(ex), int(ey), int(a1x), int(a1y), col, thick=2)
-        pme.draw_line(int(a1x), int(a1y), int(a2x), int(a2y), col, thick=2)
-        pme.draw_line(int(a2x), int(a2y), int(ex), int(ey), col, thick=2)
+        pme.draw_line(int(ex), int(ey), int(a1x), int(a1y), col, thick=1)
+        pme.draw_line(int(a1x), int(a1y), int(a2x), int(a2y), col, thick=1)
+        pme.draw_line(int(a2x), int(a2y), int(ex), int(ey), col, thick=1)
     except Exception:
         try:
             pme.draw_line(int(x), int(y), int(x + dx * length),
-                          int(y + dy * length), col, thick=2)
+                          int(y + dy * length), col, thick=1)
         except Exception:
             pass
 
@@ -360,23 +348,8 @@ def _team_color(team):
         return None
 
 
-# ============================================================================
-# КАРТА: контур геометрии BVH ("чертёж" карты) -> отрезки в мировых координатах
-# ============================================================================
-# Зачем: выпуклая оболочка (hull) - просто многоугольник вокруг геометрии,
-# карту по нему не узнать. Реальный контур даёт распознаваемый силуэт
-# карты (стены, проёмы, площадки) из ТОЙ ЖЕ геометрии, что уже лежит в
-# кэше (cache/geometry/<map>.pkl) - без единого нового ассета.
-#
-# Как: XY-проекция треугольников -> occupancy-растр (Pillow) -> граничные
-# рёбра ячеек -> отрезки. Растр строится один раз на карту (фоновый
-# поток), результат кэшируется на объекте BVH.
-#
-# Два уровня детализации:
-#   * detail (384 px) - обзорный режим (радар крутится, видно окно ~900
-#     юнитов): нужны тонкие стены;
-#   * coarse (128 px) - режим "вся карта": деталей не видно, зато сегментов
-#     в разы меньше - дешевле рисовать каждый кадр.
+# КАРТА: контур геометрии BVH ("чертёж" карты) -> отрезки в мировых координатах Зачем: выпуклая
+# оболочка (hull) - просто многоугольник вокруг геометрии, карту по нему не узнать.
 _MAP_PICTURE_PX = 384
 _MAP_PICTURE_PX_COARSE = 128
 _MAP_PICTURE_MAX_TRIS = 800000     # потолок растеризации (шаг по треугольникам)
@@ -435,8 +408,11 @@ def _raster_boundary(img, minx, miny, sx, sy, mask=None):
                                       minx + x * sx, miny + (n - y) * sy))
                     start = None
             if start is not None:
-                segs.append((minx + start * sx, miny + (n - y) * sy,
-                             minx + n * sx, miny + (n - y) * sy))
+                _mx = minx + (start + n) * 0.5 * sx
+                _my = miny + (n - y) * sy
+                if _reachable(_mx, _my):
+                    segs.append((minx + start * sx, miny + (n - y) * sy,
+                                 minx + n * sx, miny + (n - y) * sy))
         # вертикальные рёбра: между столбцами x и x+1
         for x in range(n - 1):
             start = None
@@ -452,8 +428,11 @@ def _raster_boundary(img, minx, miny, sx, sy, mask=None):
                                       minx + (x + 1) * sx, miny + (n - y) * sy))
                     start = None
             if start is not None:
-                segs.append((minx + (x + 1) * sx, miny + (n - start) * sy,
-                             minx + (x + 1) * sx, miny + 0.0))
+                _mx = minx + (x + 1) * sx
+                _my = miny + (n - (start + n) * 0.5) * sy
+                if _reachable(_mx, _my):
+                    segs.append((minx + (x + 1) * sx, miny + (n - start) * sy,
+                                 minx + (x + 1) * sx, miny))
         return segs
     except Exception:
         return []
@@ -484,17 +463,14 @@ def _build_map_picture(bvh):
         sy = (maxy - miny) / n
         img = Image.new("L", (n, n), 0)
         draw = ImageDraw.Draw(img)
-        # Маска ДОСТИЖИМОЙ области: плоская геометрия (полы/потолки, разброс
-        # по Z ~0) - её проекция = footprint проходимой части карты. Стены вне
-        # этой области (внешний периметр, тех. геометрия) на радар не рисуем.
+        # Маска ДОСТИЖИМОЙ области: плоская геометрия (полы/потолки, разброс по Z ~0) - её проекция =
+        # footprint проходимой части карты.
         floor_img = Image.new("L", (n, n), 0)
         floor_draw = ImageDraw.Draw(floor_img)
         step = max(1, len(tris) // _MAP_PICTURE_MAX_TRIS)
         _chunk = 0
-        # Индексный проход, а не tris[::step]: для flat-кэша срез
-        # материализовал бы все ~1.15M Triangle-объектов разом (GIL-пик),
-        # а так они создаются порциями между sleep'ами. Когда доступен
-        # плоский буфер - читаем координаты прямо из него (без объектов).
+        # Индексный проход, а не tris[::step]: для flat-кэша срез материализовал бы все ~1.15M
+        # Triangle-объектов разом (GIL-пик), а так они создаются порциями между sleep'ами.
         flat = getattr(bvh, "_flat", None)
         for _ti in range(0, len(tris), step):
             try:
@@ -508,10 +484,8 @@ def _build_map_picture(bvh):
                     ax, ay, az = t.v0.x, t.v0.y, t.v0.z
                     bx, by, bz = t.v1.x, t.v1.y, t.v1.z
                     cx, cy, cz = t.v2.x, t.v2.y, t.v2.z
-                # Только ВЕРТИКАЛЬНАЯ геометрия (стены): у полов/потолков
-                # разброс по Z ~0, и их проекция заливала бы карту сплошным
-                # прямоугольником (видно было только внешний контур).
-                # Стены - это то, из чего читается структура карты.
+                # Только ВЕРТИКАЛЬНАЯ геометрия (стены): у полов/потолков разброс по Z ~0, и их проекция заливала
+                # бы карту сплошным прямоугольником (видно было только внешний контур).
                 zs = (az, bz, cz)
                 pts = [
                     ((ax - minx) / sx, n - (ay - miny) / sy),
@@ -527,9 +501,8 @@ def _build_map_picture(bvh):
                 draw.polygon(pts, fill=255)
             except Exception:
                 pass
-            # Пауза каждые ~15 тыс. треугольников: отдаём GIL рендер-потоку,
-            # иначе оверлей встаёт на всё время сборки (и выход приложения
-            # ждёт завершения потока).
+            # Пауза каждые ~15 тыс. треугольников: отдаём GIL рендер-потоку, иначе оверлей встаёт на всё время
+            # сборки (и выход приложения ждёт завершения потока).
             _chunk += 1
             if _chunk >= 15000:
                 _chunk = 0
@@ -537,7 +510,7 @@ def _build_map_picture(bvh):
         segs = _raster_boundary(img, minx, miny, sx, sy, mask=floor_img)
         if not segs:
             return None
-        # грубая версия ( downsample растра ) - для режима "вся карта"
+        # грубая версия ( downsample растра ) - для режима "вся карта".
         nc = _MAP_PICTURE_PX_COARSE
         try:
             small = img.resize((nc, nc), Image.BOX)
@@ -563,22 +536,18 @@ def _build_map_picture(bvh):
         return None
 
 
-# --- кэш картинки карты (лёгкий, без BVH) -----------------------------------
-# Распаковка BVH-pickle (11-45 МБ) держит GIL на 2-15 c и вешает ВЕСЬ
-# оверлей. Радару BVH не нужен - нужны только отрезки карты. Поэтому
-# картинка кэшируется отдельно маленьким файлом (десятки КБ) и грузится
-# мгновенно; BVH поднимается только когда он реально нужен (триггер).
+# --- кэш картинки карты (лёгкий, без BVH) ---
+# Распаковка BVH-pickle (11-45 МБ) держит GIL на 2-15 c и вешает ВЕСЬ оверлей. Радару BVH не нужен
+# - нужны только отрезки карты.
 _PICTURE_CACHE_DIR = os.path.abspath(
     os.path.join(os.path.dirname(__file__), "..", "cache", "geometry"))
 _map_name_cache = {"name": None, "ts": 0.0}
 _picture_mem = {"name": None, "pic": None}
 _picture_geo_check = {"name": None, "ts": 0.0, "stamp": None}
 # Кэш экранных отрезков карты (после аффинного перехода и отсечения по панели).
-# Пока переход не меняется (режим "вся карта": статические панель и границы),
-# отсечение не повторяется - в кадре только draw_line.
 _seg_cache = {"key": None, "segs": ()}
-# Существование файла лёгкого кэша проверяем при смене карты, а не каждый кадр:
-# раньше это был лишний syscall (os.path.exists) в горячем пути радара.
+# Существование файла лёгкого кэша проверяем при смене карты, а не каждый кадр: раньше это был
+# лишний syscall (os.path.exists) в горячем пути радара.
 _pic_file_ok = {"name": None, "ok": False}
 _radar_dbg = {"segs": 0, "cache": 0,          # ESP-LAG-DBG
               "py_sum": 0.0, "py_max": 0.0,   # ESP-LAG-DBG
@@ -757,9 +726,8 @@ def current_picture():
             _picture_mem["name"] = mn
             _picture_mem["pic"] = pic
             return pic
-        # Кэша нет - строим картинку (в фоне, без блокировки оверлея).
-        # Загрузчик поднимает геометрию только когда она помечена как
-        # нужная (need_bvh) - иначе BVH так и не появится.
+        # Кэша нет - строим картинку (в фоне, без блокировки оверлея). Загрузчик поднимает геометрию
+        # только когда она помечена как нужная (need_bvh) - иначе BVH так и не появится.
         try:
             from features.bvh.map_loader import LOADER as _LD
             _LD.set_needed(True, owner="radar")
@@ -803,9 +771,8 @@ def _ensure_map_picture(bvh):
     try:
         pic = getattr(bvh, "_radar_picture", None)
         if pic is not None:
-            # Картинка уже собрана в памяти - но файла кэша на диске может
-            # не быть (его удалили, или чистая машина): дописываем, иначе
-            # после перезапуска радар снова не поедет.
+            # Картинка уже собрана в памяти - но файла кэша на диске может не быть (его удалили, или чистая
+            # машина): дописываем, иначе после перезапуска радар снова не поедет.
             try:
                 _ensure_picture_cache_saved(pic)
             except Exception:
@@ -815,9 +782,14 @@ def _ensure_map_picture(bvh):
         prev = _picture_threads.get(key)
         if prev is not None:
             _thread, ref = prev
-            if ref() is bvh:
-                return None        # уже собираем (или собирали) для этого BVH
+            if ref() is bvh and _thread.is_alive():
+                return None        # уже собираем для этого BVH
             _picture_threads.pop(key, None)
+        # Отрицательный мемоар: сборка не удалась — не плодим потоки каждый
+        # кадр, повторяем не чаще раза в 30 с.
+        failed_ts = getattr(bvh, "_radar_picture_failed_ts", 0.0)
+        if failed_ts and (time.time() - failed_ts) < 30.0:
+            return None
 
         def _worker():
             try:
@@ -832,8 +804,17 @@ def _ensure_map_picture(bvh):
                             _picture_mem["pic"] = pic
                     except Exception:
                         pass
+                else:
+                    bvh._radar_picture_failed_ts = time.time()
             except Exception:
-                pass
+                try:
+                    bvh._radar_picture_failed_ts = time.time()
+                except Exception:
+                    pass
+            finally:
+                cur = _picture_threads.get(key)
+                if cur is not None and cur[0] is threading.current_thread():
+                    _picture_threads.pop(key, None)
         t = threading.Thread(target=_worker, name="radar-picture", daemon=True)
         _picture_threads[key] = (t, weakref.ref(bvh))
         t.start()
@@ -850,7 +831,7 @@ def _picture_segments(pic, wx0, wy0, wx1, wy1, coarse=False, min_len=0.0):
     try:
         segs = pic["coarse"] if coarse else pic["segs"]
         if coarse:
-            # грубая версия без индекса - отсев построчно
+            # грубая версия без индекса - отсев построчно.
             out = []
             for s in segs:
                 if (s[0] < wx1 and s[2] > wx0 and s[1] < wy1 and s[3] > wy0):
@@ -925,7 +906,14 @@ def _map_texture(pme, pic, size, fx=1.0, fy=1.0):
                 continue
             drw.line([(int(_cl[0]), int(_cl[1])), (int(_cl[2]), int(_cl[3]))],
                      fill=fill, width=1)
-        path = os.path.join(_PICTURE_CACHE_DIR, "_map_tex_%d.png" % size)
+        # Имя файла включает карту и флипы: раньше все карты писали в один _map_tex_<size>.png и
+        # перетирали текстуру друг друга при смене карты.
+        _mn = str(_current_map_name() or "map").lower()
+        _mn = "".join(ch for ch in _mn if ch.isalnum() or ch in "_-") or "map"
+        path = os.path.join(
+            _PICTURE_CACHE_DIR,
+            "_map_tex_%s_%d_%d%d.png" % (
+                _mn, size, int(fx < 0.0), int(fy < 0.0)))
         img.save(path, "PNG")
         tex = pme.load_texture(path)
     except Exception:
@@ -972,7 +960,9 @@ def _is_alive_ent(ent):
         pass
     try:
         life = getattr(ent, "life_state", None)
-        if life is not None and int(life) != 256:
+        # совместимо и с байтом (0=жив), и со старым int==256 (0x100): жив,
+        # если младший байт нулевой
+        if life is not None and (int(life) & 0xFF) != 0:
             return False
     except Exception:
         pass
@@ -1021,7 +1011,13 @@ def render_radar(pme, Options, screen_w, screen_h, ents=None, local_origin=None,
     cy = y + size // 2
     panel = (x, y, x + size, y + size)
 
-    cols = _spec._panel_colors(pme)
+    # У радара своя прозрачность фона (RadarBgOpacity), общий ползунок
+    # OverlayBgOpacity на него не действует.
+    try:
+        _radar_bg = int(Options.get("RadarBgOpacity", 92) or 0)
+    except Exception:
+        _radar_bg = 92
+    cols = _spec._panel_colors(pme, _radar_bg, 100)
     bg, border, accent = cols["bg"], cols["border"], cols["accent"]
     # Тиммейтов по умолчанию рисуем белыми; "RadarColorTeammates" включает
     # их индивидуальные цвета из игры (как на миникарте CS2).
@@ -1093,9 +1089,8 @@ def render_radar(pme, Options, screen_w, screen_h, ents=None, local_origin=None,
     # оболочки). Строится в фоновом потоке, кэш - на объекте BVH.
     pic = current_picture()
     if pic is not None:
-        # Границы карты берём ИЗ КАРТИНКИ: BVH может быть не загружен (он
-        # тяжёлый и радару не нужен), а без bounds не включается режим
-        # "вся карта" и карта не рисуется.
+        # Границы карты берём ИЗ КАРТИНКИ: BVH может быть не загружен (он тяжёлый и радару не нужен), а
+        # без bounds не включается режим "вся карта" и карта не рисуется.
         try:
             bounds = pic["bounds"]
         except Exception:
@@ -1112,9 +1107,8 @@ def render_radar(pme, Options, screen_w, screen_h, ents=None, local_origin=None,
         _bvh = _try_load_bvh()
         pic = _ensure_map_picture(_bvh) if _bvh is not None else None
         if pic is not None:
-            # Картинка готова - сохраняем лёгкий кэш, если его нет (например,
-            # его удалили, а BVH уже в памяти: без этого кэш на диске больше
-            # не восстановится и после перезапуска радар снова не поедет).
+            # Картинка готова - сохраняем лёгкий кэш, если его нет (например, его удалили, а BVH уже в памяти:
+            # без этого кэш на диске больше не восстановится и после перезапуска радар снова не…
             _ensure_picture_cache_saved(pic)
     else:
         # Картинка есть - тяжёлая геометрия не нужна (экономим GIL-фриз).
@@ -1144,21 +1138,20 @@ def render_radar(pme, Options, screen_w, screen_h, ents=None, local_origin=None,
     if _pic_ms > _rdb["pic_max"]:                         # ESP-LAG-DBG
         _rdb["pic_max"] = _pic_ms                         # ESP-LAG-DBG
 
-    # --- режим и трансформация (два раздельных случая, без общих формул) ---
-    # "Центрировать на игроке" (RadarCenterOnPlayer):
-    #   True  - обзорный вид вокруг игрока (текущее поведение);
-    #   False - вся карта целиком, игрок и точки просто на ней.
+    # --- режим и трансформация (раздельные случаи, без общих формул) ---
+    # "Центрировать на игроке" (RadarCenterOnPlayer) - САМОСТОЯТЕЛЬНЫЙ режим: True - вид вокруг игрока
+    # радиусом _VIEW_RADIUS_UNITS/zoom; False - вся карта целиком, игрок и точки просто…
     center_on_player = bool(Options.get("RadarCenterOnPlayer", True))
     rotate = (bool(Options.get("RadarRotate", True)) and has_local
               and center_on_player)
+    centered = has_local and center_on_player
+    whole_map = (not centered) and bounds is not None
 
     if rotate:
         view_radius = _VIEW_RADIUS_UNITS / zoom
         scale = (size / 2.0 - 10.0) / view_radius if view_radius > 0 else 0.0
-        # ВАЖНО: имена _rc/_rs, а не c/s: ниже цикл отрисовки карты
-        # использует переменную s, и она затирала sin(yaw) в замыкании
-        # _to_px -> TypeError -> на радаре не рисовалось НИЧЕГО (ни карты,
-        # ни игрока, ни точек) в режиме вращения (т.е. в матче).
+        # ВАЖНО: имена _rc/_rs, а не c/s: ниже цикл отрисовки карты использует переменную s, и она
+        # затирала sin(yaw) в замыкании _to_px -> TypeError -> на радаре не рисовалось НИЧЕГО (ни…
         _rc, _rs = math.cos(yaw), math.sin(yaw)
 
         def _to_px(wx, wy):
@@ -1171,6 +1164,18 @@ def render_radar(pme, Options, screen_w, screen_h, ents=None, local_origin=None,
             return cx + r * scale, cy - f * scale
 
         arrow = (0.0, -12.0)          # взгляд всегда вверх
+
+    elif centered:
+        # Вид вокруг игрока, север вверху (галочка "Центрировать на игроке" без "Радар крутится за
+        # игроком").
+        view_radius = _VIEW_RADIUS_UNITS / zoom
+        scale = (size / 2.0 - 10.0) / view_radius if view_radius > 0 else 0.0
+        refx, refy = lox, loy
+
+        def _to_px(wx, wy):
+            return cx + (wx - refx) * scale, cy - (wy - refy) * scale
+
+        arrow = (math.cos(yaw) * 12.0, -math.sin(yaw) * 12.0)
 
     elif bounds is not None:
         minx, miny, maxx, maxy = bounds
@@ -1209,9 +1214,7 @@ def render_radar(pme, Options, screen_w, screen_h, ents=None, local_origin=None,
     if pic is not None:
         try:
             _t_seg = time.perf_counter()   # ESP-LAG-DBG
-            # Мелкие детали (короткие отрезки) засоряют панель и мешают
-            # читать обстановку - режем их. Порог = 1.6 ячейки растра:
-            # остаются только крупные структуры.
+            # Мелкие детали (короткие отрезки) засоряют панель и мешают читать обстановку - режем их.
             _cell = 0.0
             try:
                 _b = pic["bounds"]
@@ -1220,9 +1223,6 @@ def render_radar(pme, Options, screen_w, screen_h, ents=None, local_origin=None,
                 _cell = 0.0
             _min_len = _cell * 4.5
             # Переход мир -> экран панели - ОДИН аффинный переход на кадр.
-            # Раньше на КАЖДЫЙ отрезок вызывались _flip_frame (2 раза) и
-            # _to_px (2 раза): на 200-1400 отрезках это тысячи вызовов и
-            # кортежей в кадре, то есть и время, и мусор для GC.
             try:
                 _fx = -1.0 if bool(Options.get("RadarFlipX", False)) else 1.0
                 _fy = -1.0 if bool(Options.get("RadarFlipY", False)) else 1.0
@@ -1241,25 +1241,34 @@ def render_radar(pme, Options, screen_w, screen_h, ents=None, local_origin=None,
                 segs = _picture_segments(pic, wx0, wy0, wx1, wy1, coarse=False,
                                          min_len=_min_len)
             else:
-                # Флип применяется к точке, а центр (refx/refy) берётся как
-                # есть - как было в прежнем _to_px (поведение не меняем).
+                # Флип применяется к точке, а центр (refx/refy) берётся как есть - как было в прежнем _to_px
+                # (поведение не меняем).
                 _a = scale * _fx
                 _b = 0.0
                 _c = cx - scale * refx
                 _d = 0.0
                 _e = -scale * _fy
                 _f = cy + scale * refy
-                # Отрезки нужны только если текстурный путь недоступен.
-                segs = None
+                if centered:
+                    # Вид вокруг игрока: берём только видимую область по
+                    # индексу (как в режиме вращения), а не всю карту.
+                    _R = view_radius + 64.0
+                    _cxw = refx if _fx > 0 else -refx
+                    _cyw = refy if _fy > 0 else -refy
+                    segs = _picture_segments(pic, _cxw - _R, _cyw - _R,
+                                             _cxw + _R, _cyw + _R,
+                                             coarse=False, min_len=_min_len)
+                else:
+                    # Отрезки нужны, только если текстура недоступна.
+                    segs = None
             # Линии карты отсекаем по панели - без этого они вылезают за
             # её пределы (особенно в режиме вращения).
             _px0, _py0 = panel[0] + 1, panel[1] + 1
             _px1, _py1 = panel[2] - 1, panel[3] - 1
-            # Режим "вся карта": переход постоянен, поэтому карта - ОДНА
-            # текстура размером с панель и один draw_texture в кадре вместо
-            # ~1400 draw_line. Не вышло с текстурой - рисуем отрезками.
+            # Режим "вся карта": переход постоянен, поэтому карта - ОДНА текстура размером с панель и один
+            # draw_texture в кадре вместо ~1400 draw_line.
             _tex = None
-            if not rotate:
+            if whole_map:
                 _tex = _map_texture(pme, pic, size, _fx, _fy)
             if _tex is not None:
                 try:
@@ -1277,9 +1286,8 @@ def render_radar(pme, Options, screen_w, screen_h, ents=None, local_origin=None,
                     segs = _picture_segments(pic, _bb[0], _bb[1], _bb[2],
                                              _bb[3], coarse=True,
                                              min_len=_min_len)
-                # В режиме "вся карта" переход постоянен: отсечение считается
-                # один раз, в кадре остаются только вызовы draw_line. В режиме
-                # вращения ключ меняется каждый кадр - тогда считаем заново.
+                # В режиме "вся карта" переход постоянен: отсечение считается один раз, в кадре остаются только
+                # вызовы draw_line. В режиме вращения ключ меняется каждый кадр - тогда считаем заново.
                 _key = (_a, _b, _c, _d, _e, _f, _px0, _py0, _px1, _py1, id(pic))
                 if _seg_cache["key"] != _key:
                     _out = []
@@ -1368,18 +1376,15 @@ def render_radar(pme, Options, screen_w, screen_h, ents=None, local_origin=None,
                 ex, ey, _eyaw = _flip_frame(Options, ex, ey, _eyaw)
             except Exception:
                 pass
-            # Локальный игрок в снапшоте ОТСУТСТВУЕТ (скан его пропускает),
-            # поэтому по позиции ничего не отсекаем: иначе в fallback-режиме
-            # (локальной позиции нет - берём первую сущность за опорную) та
-            # опорная сущность исчезала бы с радара.
+            # Локальный игрок в снапшоте ОТСУТСТВУЕТ (скан его пропускает), поэтому по позиции ничего не
+            # отсекаем: иначе в fallback-режиме (локальной позиции нет - берём первую сущность за…
             _n_seen += 1
             px, py = _to_px(ex, ey)
             if not _in_panel(px, py, 2):
                 continue
             if ent.is_enemy:
-                # Цвет как в игре: сначала индивидуальный цвет игрока
-                # (палитра из 5 цветов), иначе - цвет по логике glow.
-                # Любая ошибка здесь не должна убирать сущность с радара.
+                # Цвет как в игре: сначала индивидуальный цвет игрока (палитра из 5 цветов), иначе - цвет по
+                # логике glow. Любая ошибка здесь не должна убирать сущность с радара.
                 col = None
                 try:
                     hexcol = _entity_color(Options, ent, True)
@@ -1394,9 +1399,8 @@ def render_radar(pme, Options, screen_w, screen_h, ents=None, local_origin=None,
                     except Exception:
                         col = None
             else:
-                # Тиммейты: по умолчанию белые (так их видно сразу), но если
-                # включён "RadarColorTeammates" - красим их тоже их
-                # индивидуальным цветом из игры (как на миникарте CS2).
+                # Тиммейты: по умолчанию белые (так их видно сразу), но если включён "RadarColorTeammates" -
+                # красим их тоже их индивидуальным цветом из игры (как на миникарте CS2).
                 col = tm_col
                 if _tm_player_colors:
                     try:
@@ -1412,12 +1416,22 @@ def render_radar(pme, Options, screen_w, screen_h, ents=None, local_origin=None,
                 if _valid_yaw(_yaw):
                     _dx, _dy = _facing_dir(_yaw, yaw_deg, rotate)
                     _draw_arrow(pme, px, py, _dx, _dy, col)
+                    if ent.is_enemy:
+                        # Точка РОВНО в мировой позиции врага: стрелка центрирована на этой же точке (см. _draw_arrow),
+                        # т.е. точка - в центре стрелки. draw_pixel, а не круг: draw_circle при малом радиусе…
+                        try:
+                            pme.draw_pixel(int(px), int(py), col)
+                        except Exception:
+                            pme.draw_circle(int(px), int(py), 1, col)
                 else:
-                    pme.draw_circle(int(px), int(py), 3, col)
+                    if ent.is_enemy:
+                        pme.draw_pixel(int(px), int(py), col)
+                    else:
+                        pme.draw_circle(int(px), int(py), 3, col)
                 _n_drawn += 1
             except Exception:
                 try:
-                    pme.draw_circle(int(px), int(py), 3, col)
+                    pme.draw_circle(int(px), int(py), 2, col)
                 except Exception:
                     pass
         except Exception:
@@ -1426,12 +1440,31 @@ def render_radar(pme, Options, screen_w, screen_h, ents=None, local_origin=None,
     _radar_stats["seen"] = _n_seen
     _radar_stats["drawn"] = _n_drawn
 
-    # --- локальный игрок: та же стрелка-треугольник, что и у остальных ---
+    # --- локальный игрок: стрелка + луч направления на 500 юнитов ---
     if has_local:
         try:
             lp = _to_px(lox, loy)
             lx, ly = int(lp[0]), int(lp[1])
-            _dx, _dy = _facing_dir(yaw_deg, 0.0, False)
+            _dx, _dy = _facing_dir(yaw_deg, yaw_deg, rotate)
+            # Стрелка центрирована на позиции (остриё на +length/2).
             _draw_arrow(pme, lx, ly, _dx, _dy, local_col, length=13.0, half=5.0)
+            # Луч 500 юнитов - ОТ ОСТРИЯ стрелки, а не от центра: раньше он начинался в центре и закрашивался
+            # стрелкой; при малом масштабе (RadarZoom<1 или режим "вся карта") от 500 юнитов…
+            try:
+                if scale > 0.0:
+                    _ahead = 13.0 * 0.5 + 1.0
+                    _sx = lx + _dx * _ahead
+                    _sy = ly + _dy * _ahead
+                    _ray = 500.0 * float(scale)
+                    _seg = _clip_seg(_sx, _sy,
+                                     _sx + _dx * _ray, _sy + _dy * _ray,
+                                     panel[0] + 2, panel[1] + 2,
+                                     panel[2] - 2, panel[3] - 2)
+                    if _seg is not None:
+                        pme.draw_line(int(_seg[0]), int(_seg[1]),
+                                      int(_seg[2]), int(_seg[3]),
+                                      local_col, thick=1)
+            except Exception:
+                pass
         except Exception:
             pass

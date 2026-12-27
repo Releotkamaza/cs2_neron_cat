@@ -1,14 +1,14 @@
 import pyMeow as pme
 
 # ==================== Контракт resolve_color (важно) ====================
-# pme.get_color возвращает СПИСОК [r, g, b, a] - он НЕ хэшируемый и не
-# может быть ключом словаря (прецедент: кэш в draw.py v3 уронил ESP,
-# v3.1 починил; isinstance-tuple в draw_health_bar молча игнорировал
-# цвет). Семантика: строки (hex) - парсятся и кэшируются здесь с лимитом
-# 1000 (вытеснение самой старой записи); кортежи/списки и прочие
-# не-строки - проход насквозь без кэша. Функция детерминирована (тот же
-# вход - тот же выход): кэширование НАД ней безопасно, если ключ
-# хэшируемый.
+# pme.get_color возвращает dict {'r','g','b','a'} (факт установленного
+# pyMeow: НЕ список и не кортеж — из-за старой версии комментария в
+# draw.py проверка isinstance((tuple, list)) отбрасывала его и полосы
+# красились запасным зелёным). Семантика: строки (hex) - парсятся и
+# кэшируются здесь с лимитом 1000 (вытеснение самой старой записи);
+# кортежи/списки/dict и прочие не-строки - проход насквозь без кэша.
+# Функция детерминирована (тот же вход - тот же выход): кэширование НАД
+# ней безопасно, если ключ хэшируемый.
 
 # Ограниченный кэш цветов (максимум 1000 записей)
 _COLOR_CACHE = {}
@@ -28,6 +28,11 @@ def resolve_color(color):
         resolved = pme.get_color(color)
     except Exception:
         resolved = pme.get_color("#FFFFFF")
+    else:
+        # pme.get_color не бросает на битом hex - молча возвращает чёрный.
+        # Валидируем сами, чтобы фоллбэк на белый был достижим.
+        if not _valid_hex(color):
+            resolved = pme.get_color("#FFFFFF")
     
     # Ограничиваем размер кэша
     if len(_COLOR_CACHE) >= _COLOR_CACHE_MAX:
@@ -40,9 +45,22 @@ def resolve_color(color):
     _COLOR_CACHE[color] = resolved
     return resolved
 
+def _valid_hex(color):
+    if not isinstance(color, str) or len(color) != 7 or color[0] != "#":
+        return False
+    try:
+        int(color[1:], 16)
+        return True
+    except ValueError:
+        return False
+
+
 def clamp(v, lo, hi):
     try:
-        return max(lo, min(hi, float(v)))
+        f = float(v)
+        if f != f:  # NaN: не даём max(lo, min(hi, nan)) вернуть hi
+            return lo
+        return max(lo, min(hi, f))
     except Exception:
         return lo
 

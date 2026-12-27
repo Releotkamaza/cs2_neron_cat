@@ -4,15 +4,63 @@ from functions import toggle_registry
 from functions.config_manager import ConfigManager, apply_profile, sanitize_name
 import threading
 import time
+import ctypes
+from contextlib import contextmanager
+from ctypes import wintypes
 import win32api
 import os
 from functions import fontpaths
+from functions import esp_layout
+
+# Ключи галочек элементов ESP (реестр functions/esp_layout.py): их меняет редактор положения ESP в
+# своём процессе - основной GUI подтягивает значения в _sync_external.
+_ESP_SYNC_KEYS = tuple(
+    esp_layout.ELEMENTS[eid]["key"] for eid in esp_layout.ELEMENT_ORDER
+    if esp_layout.ELEMENTS[eid].get("key"))
+
+# Win32: HWND окна проекта и его экранный прямоугольник (для драга окна).
+# FindWindowW принимает заголовок viewport'а ("NERON", см. init_context).
+_user32 = ctypes.windll.user32
+_user32.FindWindowW.argtypes = [ctypes.c_wchar_p, ctypes.c_wchar_p]
+_user32.FindWindowW.restype = ctypes.c_void_p
+_user32.GetWindowRect.argtypes = [ctypes.c_void_p,
+                                  ctypes.POINTER(wintypes.RECT)]
+_user32.GetWindowRect.restype = ctypes.c_bool
+_user32.IsWindowVisible.argtypes = [ctypes.c_void_p]
+_user32.IsWindowVisible.restype = ctypes.c_bool
+_user32.GetForegroundWindow.restype = ctypes.c_void_p
 
 ROOT_TAG = "neron_root_window"
 
-# Triggerbot: внутренние id режима задержки срабатывания (в конфиг пишет
-# выпадающий список через _config_combo_map, в списке - русские подписи).
-# Строки ДОЛЖНЫ совпадать с functions/gameinput.DELAY_MODE_*.
+
+def _clamp255(v):
+    """Округление до байта с ограничением 0..255 (для текстур фона)."""
+    if v <= 0:
+        return 0
+    if v >= 255:
+        return 255
+    return int(v + 0.5)
+
+
+# Пороги Байера 8x8 в диапазоне (-0.5, 0.5), с центровкой ПО СТРОКЕ: из (value + 0.5)/64 - 0.5
+# вычитается среднее этой строки, поэтому сумма 8 порогов строки = 0.
+_BAYER8 = (
+    (0, 32, 8, 40, 2, 34, 10, 42),
+    (48, 16, 56, 24, 50, 18, 58, 26),
+    (12, 44, 4, 36, 14, 46, 6, 38),
+    (60, 28, 52, 20, 62, 30, 54, 22),
+    (3, 35, 11, 43, 1, 33, 9, 41),
+    (51, 19, 59, 27, 49, 17, 57, 25),
+    (15, 47, 7, 39, 13, 45, 5, 37),
+    (63, 31, 55, 23, 61, 29, 53, 21),
+)
+_BAYER_THR = tuple(
+    tuple(v - sum(row) / 8.0 for v in row)
+    for row in [[(c + 0.5) / 64.0 - 0.5 for c in r] for r in _BAYER8]
+)
+
+# Triggerbot: внутренние id режима задержки срабатывания (в конфиг пишет выпадающий список через
+# _config_combo_map, в списке - русские подписи).
 DELAY_MODE_STATIC = "static"
 DELAY_MODE_RANGE = "range"
 DELAY_MODE_DISTANCE = "distance"
@@ -97,9 +145,11 @@ class NERON_GUI:
         self.runtime = runtime
         self.flags = flags
         self.n = 0
-        self.ui_dragging = False
-        self._drag_applied = None
-        self._drag_ts = 0.0
+        # Драг окна: polling по физическому курсору (см. _poll_drag).
+        self._drag_active = False
+        self._drag_anchor = None
+        self._drag_vp = None
+        self._hwnd = None
         self.viewport_width = 900
         self.viewport_height = 780
         self.root_window = None
@@ -107,14 +157,20 @@ class NERON_GUI:
         self._trigger_enable_cb = None
         self.sep_theme = None
         self.bg_dl = None
+        self.corners_dl = None
         self.frames_dl = None
         self._frame_items = []      # (item, tab) - рамка принадлежит вкладке
         self._frame_sig = None
-        self._tab_bar_id = None
         self._tab_tags = set()
         self._tab_by_label = {}
         self._active_tab = None
         self._cur_tab = None
+        # Дизайн v9: субвкладки живут в боковой панели под своей категорией (горизонтального таб-бара
+        # нет). _cat_subs: категория -> группа, куда складываются кнопки субвкладок…
+        self._cat_subs = {}
+        self._sub_buttons = {}
+        self._sub_on_theme = None
+        self._sub_off_theme = None
         # Тогглы: реестр -> hover-попапы и sync галочек с хоткеями движка
         self._toggle_labels = dict(toggle_registry.TOGGLE_FEATURES)
         self._hover_rows = []       # (item_id, config_key, label, bindable)
@@ -127,9 +183,8 @@ class NERON_GUI:
         self._hover_show_at = 0.0
         self._hover_target_rect = None
         self._hover_clicked_close = False
-        # Захват клавиши бинда: поток только фиксирует код, DPG трогает
-        # только GUI-цикл (_process_capture). Вызовы DPG из потока в ручном
-        # цикле рендера не применялись - бинд терялся.
+        # Захват клавиши бинда: поток только фиксирует код, DPG трогает только GUI-цикл
+        # (_process_capture). Вызовы DPG из потока в ручном цикле рендера не применялись - бинд терялся.
         self._capture_sender = None
         self._capture_key_id = None
         self._capture_done = None
@@ -148,9 +203,6 @@ class NERON_GUI:
         self._cfg_list_ts = 0.0
         self._force_cfg_refresh = False
         # Реестр config-виджетов: item -> (key, type, default, extra).
-        # Полная перерисовка (_sync_all_widgets) при смене config_ts -
-        # загрузка профиля должна обновлять слайдеры/пикеры/комбо, а не
-        # только галочки тогглов.
         self._widget_reg = {}
         self._hotkey_btns = {}          # button item -> config key
         self._color_element_pickers = {}  # picker item -> (cb_key, color_key, default_hex)
@@ -159,10 +211,13 @@ class NERON_GUI:
         self._xc_preview_dl = None
         self._dot_preview_dl = None
         self._xc_noscope_panel = None   # группа "Точка ноускопа" (видимость по режиму)
+        # Редактор положения ESP - отдельное OS-окно (свой процесс, см.
+        # GUI/esp_layout_editor.py); здесь только кнопка запуска.
+        self._esp_editor_btn = None
+        self._esp_sync_tags = {}           # ключ EnableESP* -> галочка
         self._glow_custom_panel = None  # группа цветов обводки (видимость по режиму)
-        # Triggerbot, задержка: три группы-панели (видимость по режиму) и
-        # динамическая таблица "дистанция -> задержка". _delay_rows - список
-        # записей {row, cells, btn} в том же порядке, что и строки таблицы.
+        # Triggerbot, задержка: три группы-панели (видимость по режиму) и динамическая таблица "дистанция
+        # -> задержка". _delay_rows - список записей {row, cells, btn} в том же порядке, что…
         self._delay_panel_static = None
         self._delay_panel_range = None
         self._delay_panel_table = None
@@ -170,13 +225,12 @@ class NERON_GUI:
         self._delay_table_id = None
         self._delay_table_theme = None
         self._delay_rows = []
-        # Triggerbot, тиммейт-проверки: чекбоксы «не стрелять по тиммейтам»
-        # и «не стрелять, если в прицеле тиммейт» (вторая вкл. только при
-        # первой; см. _update_trigger_team_panels).
+        # Triggerbot, тиммейт-проверки: чекбоксы «не стрелять по тиммейтам» и «не стрелять, если в прицеле
+        # тиммейт» (вторая вкл. только при первой; см. _update_trigger_team_panels).
         self._trigger_team_cb = None
         self._trigger_crosshair_team_cb = None
-        # Чёрная панель категорий слева (дизайн v8.1): sidebar_w - ширина
-        # панели, content_w - ширина контента вкладок правее неё.
+        # Чёрная панель категорий слева (дизайн v8.1): sidebar_w - ширина панели, content_w - ширина
+        # контента вкладок правее неё.
         self.sidebar_w = 160
         self.content_w = self.viewport_width - self.sidebar_w
         # Категории -> субвкладки таб-бара.
@@ -190,13 +244,20 @@ class NERON_GUI:
         self.cat_off_theme = None
         self._cat_tex_tag = None
         self._cat_tex_data = None
+        # Спейсер перед котом и геометрия сайдбара: высота спейсера пересчитывается под число раскрытых
+        # субвкладок (_apply_category), чтобы кот не прыгал при смене категории.
+        self._cat_spacer = None
+        self._cat_area_h = 0
+        self._cat_head_h = 0
         self._cat_w = 144
         self._cat_h = 144
         self.config = config
         self.control_width = 250
         self.card_padding = 3
         self.palette = {
-            "bg_top": (44, 26, 84),
+            # Фон окна почти чёрный (был мутный градиент чёрный->фиолетовый). Сверху еле заметный холодный
+            # оттенок, чтобы окно не выглядело плоской заливкой; основная площадь - чёрный.
+            "bg_top": (10, 7, 13),
             "bg_bottom": (0, 0, 0),
             "panel": (21, 15, 37, 255),
             "frame": (32, 24, 54, 255),
@@ -220,8 +281,18 @@ class NERON_GUI:
         self.add_event_handlers()
 
     def hex_to_rgb(self, hex_code):
-        hex_code = hex_code.lstrip('#')
-        return tuple(int(hex_code[i:i+2], 16) for i in (0, 2, 4))
+        # Битое значение цвета (из профиля/settings) не должно ронять GUI: раньше
+        # AttributeError/ValueError улетали из конструкторов вкладок.
+        try:
+            hex_code = str(hex_code).strip().lstrip('#')
+            if len(hex_code) == 3:
+                hex_code = ''.join(ch * 2 for ch in hex_code)
+            if len(hex_code) < 6:
+                raise ValueError(hex_code)
+            return tuple(int(hex_code[i:i+2], 16) for i in (0, 2, 4))
+        except (TypeError, ValueError) as e:
+            logutil.debug(f"[gui] bad color {hex_code!r}: {e}")
+            return (255, 255, 255)
 
     def rgb_to_hex(self, rgb):
         r, g, b = [int(round(x)) for x in rgb[:3]]
@@ -237,13 +308,13 @@ class NERON_GUI:
             rgb = [float(v) for v in value[:3]]
         except (TypeError, ValueError):
             return None
-        if max(rgb, default=0.0) <= 1.0:
-            rgb = [v * 255.0 for v in rgb]
         return self.rgb_to_hex(rgb)
 
     def init_context(self):
         dpg.create_context()
-        self.viewport = dpg.create_viewport(
+        # create_viewport() в этой версии ничего не возвращает: главный viewport всегда один (тег 0),
+        # позиция - через set_viewport_pos.
+        dpg.create_viewport(
             title="NERON",
             width=self.viewport_width,
             height=self.viewport_height,
@@ -254,12 +325,57 @@ class NERON_GUI:
             max_height=self.viewport_height
         )
         dpg.setup_dearpygui()
-        # Окно настроек не должно висеть отдельным окном в панели задач.
+        # Окно NERON создаётся только в show_viewport(): ensure() здесь ждал 2 с впустую
+        # (taskbar_state.log: «окно не появилось за 2.0 c»). Скрытие - в run() после показа.
+
+    @staticmethod
+    def _font_has_cyrillic(path):
+        """Есть ли в TTF символы U+0400-U+04FF (кириллица).
+
+        Разбираем таблицу cmap (формат 4, Windows/Unicode BMP): без
+        кириллицы весь русский текст интерфейса рисуется как "???".
+        Любая ошибка чтения -> True: лучше попробовать загрузить, чем
+        отбросить рабочий шрифт из-за необычного формата.
+        """
+        import struct
         try:
-            from functions import taskbar
-            taskbar.ensure("NERON", timeout=2.0)
+            with open(path, "rb") as f:
+                data = f.read()
+            if len(data) < 12:
+                return True
+            num_tables = struct.unpack_from(">H", data, 4)[0]
+            cmap_off = None
+            for i in range(num_tables):
+                off = 12 + 16 * i
+                if len(data) < off + 16:
+                    return True
+                if data[off:off + 4] == b"cmap":
+                    cmap_off = struct.unpack_from(">I", data, off + 8)[0]
+                    break
+            if cmap_off is None or len(data) < cmap_off + 4:
+                return True
+            n_sub = struct.unpack_from(">H", data, cmap_off + 2)[0]
+            for i in range(n_sub):
+                rec = cmap_off + 4 + 8 * i
+                if len(data) < rec + 8:
+                    break
+                sub = cmap_off + struct.unpack_from(">I", data, rec + 4)[0]
+                if len(data) < sub + 14:
+                    continue
+                if struct.unpack_from(">H", data, sub)[0] != 4:
+                    continue
+                seg = struct.unpack_from(">H", data, sub + 6)[0] // 2
+                if seg <= 0 or len(data) < sub + 16 + 2 * seg * 2:
+                    continue
+                starts_at = sub + 16 + 2 * seg
+                for j in range(seg):
+                    a = struct.unpack_from(">H", data, starts_at + 2 * j)[0]
+                    b = struct.unpack_from(">H", data, sub + 14 + 2 * j)[0]
+                    if b >= 0x0410 and a <= 0x04FF:
+                        return True
+            return False
         except Exception:
-            pass
+            return True
 
     def load_ui_font(self, path=None, size=16):
         """Load and bind the custom UI font. Tries multiple fallback paths."""
@@ -283,6 +399,12 @@ class NERON_GUI:
                 for cand in candidates:
                     try:
                         if os.path.exists(cand):
+                            # Шрифт без кириллицы = весь русский текст в "???" (дефолтный шрифт DearPyGui - только латиница).
+                            # Проверяем файл ДО загрузки и берём следующий.
+                            if not self._font_has_cyrillic(cand):
+                                logutil.debug(
+                                    f"[gui] font без кириллицы, пропуск: {cand}")
+                                continue
                             self.ui_font = dpg.add_font(cand, size)
                             logutil.debug(f"[gui] UI font loaded: {cand} (size={size})")
                             break
@@ -316,9 +438,8 @@ class NERON_GUI:
             dpg.set_item_label(sender, "...")
         except Exception:
             pass
-        # Флаг для движков: биндимая клавиша не дёргает фичу/профиль.
-        # capture_ts - временная метка: по ней главный процесс понимает,
-        # что идёт бинд (булев флаг залипал - и хоткеи чита не работали).
+        # Флаг для движков: биндимая клавиша не дёргает фичу/профиль. capture_ts - временная метка: по ней
+        # главный процесс понимает, что идёт бинд (булев флаг залипал - и хоткеи чита не…
         try:
             self.flags["capture"] = True
             self.flags["capture_ts"] = time.time()
@@ -347,11 +468,8 @@ class NERON_GUI:
         в конфиг/_binds.json. Поток захвата результат только фиксирует,
         DPG не трогает."""
         if self._capture_busy:
-            # Пока идёт захват - подтверждаем окно бинда (главный процесс
-            # не должен реагировать на нажатия). Метка обновляется, пока
-            # идёт захват; если GUI умрёт/зависнет - окно истечёт само.
-            # Троттлинг 30 мс: метку читает главный процесс раз в 50 мс,
-            # писать каждый кадр - лишний IPC.
+            # Пока идёт захват - подтверждаем окно бинда (главный процесс не должен реагировать на нажатия).
+            # Метка обновляется, пока идёт захват; если GUI умрёт/зависнет - окно истечёт само.
             _now = time.time()
             if _now - getattr(self, "_capture_ts_written", 0.0) >= 0.03:
                 self._capture_ts_written = _now
@@ -365,9 +483,8 @@ class NERON_GUI:
         self._capture_done = None
         try:
             self.flags["capture"] = False
-            # Метка назначения: главный процесс игнорирует фронт только
-            # что назначенной клавиши (иначе бинд сам же и выполнил бы
-            # действие - например, "закрыть чита" закрывал бы чита).
+            # Метка назначения: главный процесс игнорирует фронт только что назначенной клавиши (иначе бинд
+            # сам же и выполнил бы действие - например, "закрыть чита" закрывал бы чита).
             self.flags["bind_ts"] = time.time()
             self.flags["bind_key"] = int(code or 0)
         except Exception:
@@ -437,15 +554,17 @@ class NERON_GUI:
                 dpg.add_theme_color(dpg.mvThemeCol_PopupBg, self.palette["panel"])
                 dpg.add_theme_color(dpg.mvThemeCol_Border, self.palette["separator"])
                 dpg.add_theme_color(dpg.mvThemeCol_BorderShadow, (0, 0, 0, 0))
-                dpg.add_theme_color(dpg.mvThemeCol_FrameBg, self.palette["frame"])
+                dpg.add_theme_color(dpg.mvThemeCol_FrameBg, (38, 28, 62, 255))
                 dpg.add_theme_color(dpg.mvThemeCol_FrameBgHovered, self.palette["frame_hover"])
                 dpg.add_theme_color(dpg.mvThemeCol_FrameBgActive, self.palette["frame_active"])
                 dpg.add_theme_color(dpg.mvThemeCol_TitleBg, (18, 12, 32, 255))
                 dpg.add_theme_color(dpg.mvThemeCol_TitleBgActive, (26, 17, 46, 255))
                 dpg.add_theme_color(dpg.mvThemeCol_TitleBgCollapsed, (18, 12, 32, 255))
                 dpg.add_theme_color(dpg.mvThemeCol_CheckMark, self.palette["accent"])
-                dpg.add_theme_color(dpg.mvThemeCol_SliderGrab, self.palette["accent"])
-                dpg.add_theme_color(dpg.mvThemeCol_SliderGrabActive, self.palette["accent_red"])
+                # Ползунки: ручка ярче фона и крупнее (GrabMinSize), иначе сливались с тёмной карточкой и их было
+                # не за что взяться.
+                dpg.add_theme_color(dpg.mvThemeCol_SliderGrab, (178, 128, 255, 255))
+                dpg.add_theme_color(dpg.mvThemeCol_SliderGrabActive, (232, 84, 108, 255))
                 dpg.add_theme_color(dpg.mvThemeCol_Button, self.palette["frame"])
                 dpg.add_theme_color(dpg.mvThemeCol_ButtonHovered, self.palette["accent_soft"])
                 dpg.add_theme_color(dpg.mvThemeCol_ButtonActive, self.palette["accent"])
@@ -465,7 +584,9 @@ class NERON_GUI:
 
                 dpg.add_theme_style(dpg.mvStyleVar_WindowPadding, 16, 16)
                 dpg.add_theme_style(dpg.mvStyleVar_FramePadding, 12, 6)
-                dpg.add_theme_style(dpg.mvStyleVar_ItemSpacing, 10, 8)
+                # Вертикальный зазор 12 (было 10, до этого 8): в плотных карточках чекбоксы функций визуально
+                # наезжали друг на друга.
+                dpg.add_theme_style(dpg.mvStyleVar_ItemSpacing, 10, 12)
                 dpg.add_theme_style(dpg.mvStyleVar_WindowRounding, 0)
                 dpg.add_theme_style(dpg.mvStyleVar_FrameRounding, 6)
                 dpg.add_theme_style(dpg.mvStyleVar_ChildRounding, 6)
@@ -495,8 +616,22 @@ class NERON_GUI:
                 dpg.add_theme_style(dpg.mvStyleVar_WindowBorderSize, 1)
                 dpg.add_theme_style(dpg.mvStyleVar_WindowRounding, 6)
         self.popup_theme = ptheme
-        # Чёрная панель категорий (дизайн v8.1): непрозрачный чёрный фон,
-        # без бордера, без скругления.
+        # Тема чекбоксов: вертикальный FramePadding 5 (штатный 6, прошлый пакет ставил 4) - рамка галочки
+        # 26 px: заметно крупнее прежней узкой, но не слипается с соседней.
+        with dpg.theme() as cbtheme:
+            with dpg.theme_component(dpg.mvCheckbox):
+                dpg.add_theme_style(dpg.mvStyleVar_FramePadding, 12, 5)
+                dpg.add_theme_style(dpg.mvStyleVar_FrameRounding, 5)
+        self.cb_theme = cbtheme
+        # Та же логика для ползунков (14.12): их рамки в списке тоже слипались в одну полосу. Высота та же
+        # 24 + 4.
+        with dpg.theme() as rtheme_rows:
+            for comp in (dpg.mvSliderInt, dpg.mvSliderFloat):
+                with dpg.theme_component(comp):
+                    dpg.add_theme_style(dpg.mvStyleVar_FramePadding, 12, 4)
+                    dpg.add_theme_style(dpg.mvStyleVar_FrameRounding, 5)
+        self.row_theme = rtheme_rows
+        # Чёрная панель категорий (дизайн v8.1): непрозрачный чёрный фон, без бордера, без скругления.
         with dpg.theme() as sbtheme:
             with dpg.theme_component(dpg.mvAll):
                 dpg.add_theme_color(dpg.mvThemeCol_ChildBg, (0, 0, 0, 255))
@@ -507,16 +642,13 @@ class NERON_GUI:
                 dpg.add_theme_style(dpg.mvStyleVar_ItemSpacing, 8, 8)
         self.sidebar_theme = sbtheme
 
-        # Тема root-окна: паддинг по X = 0 - чёрная панель категорий
-        # упирается в левый край окна (раньше WindowPadding 16 оставлял
-        # чёрную полосу между панелью и краем, потом под артом вылезал
-        # градиент). Паддинг по Y = 16 - зазор под титлбаром (28px), в
-        # котором видна акцентная линия градиента (v8.3): при паддинге 0
-        # линия наезжала на таб-хедеры (контент окна начинался сразу под
-        # титлбаром). Вертикаль панели доходит до низа окна (height=-1).
+        # Тема root-окна: паддинг по X = 0 - чёрная панель категорий упирается в левый край окна (раньше
+        # WindowPadding 16 оставлял чёрную полосу между панелью и краем, потом под артом…
         with dpg.theme() as rtheme:
             with dpg.theme_component(dpg.mvAll):
-                dpg.add_theme_style(dpg.mvStyleVar_WindowPadding, 0, 16)
+                # Вертикальный паддинг 13 (было 16): корневое окно ужато на 3 px сверху (CORNER_INSET - уголки
+                # снаружи окна), и без компенсации самая длинная вкладка получала 1 px прокрутки.
+                dpg.add_theme_style(dpg.mvStyleVar_WindowPadding, 0, 13)
                 dpg.add_theme_style(dpg.mvStyleVar_WindowBorderSize, 0)
                 dpg.add_theme_style(dpg.mvStyleVar_ItemSpacing, 0, 0)
         self.root_theme = rtheme
@@ -538,62 +670,151 @@ class NERON_GUI:
                 dpg.add_theme_color(dpg.mvThemeCol_Text, self.palette["text_muted"])
         self.cat_off_theme = catoff
 
+        # Субвкладки (v9): плоские кнопки под активной категорией.
+        with dpg.theme() as subon:
+            with dpg.theme_component(dpg.mvAll):
+                dpg.add_theme_color(dpg.mvThemeCol_Button, self.palette["accent_soft"])
+                dpg.add_theme_color(dpg.mvThemeCol_ButtonHovered, self.palette["accent_soft"])
+                dpg.add_theme_color(dpg.mvThemeCol_ButtonActive, self.palette["accent_soft"])
+                dpg.add_theme_color(dpg.mvThemeCol_Text, (245, 242, 252, 255))
+                dpg.add_theme_style(dpg.mvStyleVar_FrameBorderSize, 0)
+                dpg.add_theme_style(dpg.mvStyleVar_FramePadding, 12, 4)
+        self.sub_on_theme = subon
+
+        with dpg.theme() as suboff:
+            with dpg.theme_component(dpg.mvAll):
+                dpg.add_theme_color(dpg.mvThemeCol_Button, (0, 0, 0, 0))
+                dpg.add_theme_color(dpg.mvThemeCol_ButtonHovered, self.palette["frame_hover"])
+                dpg.add_theme_color(dpg.mvThemeCol_ButtonActive, self.palette["frame_active"])
+                dpg.add_theme_color(dpg.mvThemeCol_Text, self.palette["text_subtle"])
+                dpg.add_theme_style(dpg.mvStyleVar_FrameBorderSize, 0)
+                dpg.add_theme_style(dpg.mvStyleVar_FramePadding, 12, 4)
+        self.sub_off_theme = suboff
+
     def lerp(self, a, b, t): return a + (b - a) * t
 
-    def is_dragging(self, _, data):
-        if dpg.is_mouse_button_down(0):
-            y = data[1]
-            if -2 <= y <= 19:
-                self.ui_dragging = True
-                if dpg.is_viewport_vsync_on(): dpg.set_viewport_vsync(False)
-        else:
-            self.ui_dragging = False
-            if not dpg.is_viewport_vsync_on(): dpg.set_viewport_vsync(True)
+    # Высота полосы-титлбара корневого окна в пикселях ЭКРАНА. Шапку рисует сам ImGui: 28 px (16 шрифт
+    # + 2*6 FramePadding), контент начинается с y=44 (замер gui_probe_geom).
+    DRAG_TOP_PX = 32.0
+    # Правый верхний угол - крестик закрытия: оттуда окно не тащим.
+    DRAG_EXCLUDE_RIGHT = 48.0
+    # Зазор между кромкой вьюпорта и корневым окном (см. _build_corners):
+    # красные уголки рисуются в этом зазоре снаружи окна.
+    CORNER_INSET = 3
 
-    def drag_logic(self, _, data):
-        """Перетаскивание окна за верхнюю полосу.
+    def _window_hwnd(self):
+        """HWND окна проекта (кэшируется; при потере - переискивается)."""
+        if self._hwnd:
+            return self._hwnd
+        try:
+            self._hwnd = _user32.FindWindowW(None, "NERON") or None
+        except Exception:
+            self._hwnd = None
+        return self._hwnd
 
-        data[1]/data[2] в DPG 2.3.1 - НАКОПЛЕННАЯ дельта с начала драга
-        (ImGui::GetMouseDragDelta, см. src/mvGlobalHandlers.cpp), а не
-        дельта за кадр. Раньше она прибавлялась к текущей позиции целиком,
-        поэтому смещение складывалось и окно уезжало от курсора, а фильтр
-        "каждое 30-е событие" отбрасывал 29 из 30 (перетаскивание рваное).
-        Теперь храним уже применённую дельту и двигаем окно на разницу,
-        троттлим по времени."""
-        if not self.ui_dragging or not dpg.is_mouse_button_down(0):
-            self._drag_applied = None
+    def _window_rect(self):
+        hwnd = self._window_hwnd()
+        if not hwnd:
+            return None
+        r = wintypes.RECT()
+        try:
+            if not _user32.GetWindowRect(hwnd, ctypes.byref(r)):
+                self._hwnd = None
+                return None
+        except Exception:
+            self._hwnd = None
+            return None
+        return r
+
+    def _poll_drag(self):
+        """Перетаскивание окна за верхнюю полосу (вызывается каждый кадр).
+
+        Почему polling, а не mouse-drag handler: ImGui считает накопленную
+        drag-дельту от координат курсора ОТНОСИТЕЛЬНО ОКНА. Как только окно
+        сдвигается, эти координаты меняются на величину сдвига, дельта
+        «отпрыгивает» назад - окно дёргается на месте и не едет. Здесь
+        смещение считается по ФИЗИЧЕСКИМ экранным координатам курсора
+        (GetCursorPos): они от перемещения окна не зависят.
+
+        Проверено оффлайн (drag_probe2): глобальные mouse-хендлеры DPG
+        срабатывают, но двигать окно из них нельзя; polling по GetCursorPos +
+        set_viewport_pos двигает реальное OS-окно (GetWindowRect).
+
+        Hit-test тоже по физике: курсор (GetCursorPos) минус GetWindowRect.
+        Локальные координаты DPG для этого не годятся - в этой сборке они
+        не совпадают с координатами отрисовки (окно ехало не за шапку, а
+        ниже, и не по всей ширине - живой отзыв 2026-12-11).
+        """
+        try:
+            down = bool(win32api.GetKeyState(0x01) & 0x8000)
+        except Exception:
+            down = False
+
+        if not down:
+            self._drag_active = False
             return
-        dx = data[1]; dy = data[2]
-        # Новая серия: накопленная дельта начинается почти с нуля (ImGui
-        # сбрасывает её при отпускании), а также если раньше не было базы.
-        if (self._drag_applied is None
-                or dx < self._drag_applied[0] or dy < self._drag_applied[1]):
-            self._drag_applied = (dx, dy)
+
+        # СКРЫТОЕ окно не тащим. GetWindowRect у скрытого окна продолжает отдавать старые координаты,
+        # поэтому одной проверки видимости достаточно.
+        hwnd = self._window_hwnd()
+        if not hwnd:
+            self._drag_active = False
             return
-        now = time.time()
-        if (now - self._drag_ts) < 0.016:
+        try:
+            if not _user32.IsWindowVisible(hwnd):
+                self._drag_active = False
+                return
+        except Exception:
+            pass
+        # Тянуть основное окно можно только когда оно в фокусе: иначе перетаскивание в окне редактора ESP,
+        # лежащем поверх шапки NERON, одновременно тащило бы и основное окно.
+        try:
+            if _user32.GetForegroundWindow() != hwnd:
+                self._drag_active = False
+                return
+        except Exception:
+            pass
+
+        if not self._drag_active:
+            rect = self._window_rect()
+            if rect is None:
+                return
+            try:
+                cx, cy = win32api.GetCursorPos()
+            except Exception:
+                return
+            rx = cx - rect.left
+            ry = cy - rect.top
+            w = rect.right - rect.left
+            # Только верхняя полоса шапки, только внутри окна, мимо крестика.
+            if ry < 0 or ry > self.DRAG_TOP_PX:
+                return
+            if rx < 0 or rx >= w - self.DRAG_EXCLUDE_RIGHT:
+                return
+            self._drag_anchor = (cx, cy)
+            # Позиция окна = левый верхний угол GetWindowRect: set_viewport_pos двигает именно его (проверено
+            # move_probe).
+            self._drag_vp = (rect.left, rect.top)
+            self._drag_active = True
             return
-        ax, ay = self._drag_applied
-        self._drag_applied = (dx, dy)
-        self._drag_ts = now
-        pos = dpg.get_viewport_pos()
-        dpg.configure_viewport(self.viewport, x_pos=pos[0] + (dx - ax),
-                               y_pos=pos[1] + (dy - ay))
+
+        try:
+            cx, cy = win32api.GetCursorPos()
+            ax, ay = self._drag_anchor
+            vx, vy = self._drag_vp
+            dpg.set_viewport_pos([vx + (cx - ax), vy + (cy - ay)])
+        except Exception:
+            pass
 
     def add_event_handlers(self):
-        with dpg.handler_registry():
-            dpg.add_mouse_drag_handler(0, callback=self.drag_logic)
-            dpg.add_mouse_move_handler(callback=self.is_dragging)
         dpg.set_viewport_always_top(True)
 
     def run(self):
         # Ручной цикл рендера: sync галочек, захват бинда, hover-попапы,
         # рамки, список конфигов - каждый кадр в GUI-потоке.
         dpg.show_viewport()
-        # Окно настроек: убрать из панели задач + наша иконка.
-        # Раньше это делалось один раз ДО show_viewport() - окна тогда ещё
-        # не было, вызов промахивался, и окно оставалось в панели задач с
-        # иконкой питона. Теперь применяем после показа и повторяем в фоне.
+        # Окно настроек: убрать из панели задач + наша иконка. Теперь применяем после показа и повторяем в
+        # фоне.
         try:
             from functions import taskbar as _tb
             _tb.ensure("NERON", timeout=5.0)
@@ -611,6 +832,11 @@ class NERON_GUI:
             pass
         while dpg.is_dearpygui_running():
             now = time.time()
+            # Драг окна - каждый кадр, до отрисовки (см. _poll_drag).
+            try:
+                self._poll_drag()
+            except Exception as e:
+                logutil.debug(f"[gui] drag error: {e}")
             if now - self._sync_last_ts >= self._sync_interval:
                 self._sync_last_ts = now
                 self._check_config_ts()
@@ -620,6 +846,10 @@ class NERON_GUI:
                 self._update_cache_status()
             except Exception as e:
                 logutil.debug(f"[gui] cache status error: {e}")
+            try:
+                self._update_grenade_status()
+            except Exception as e:
+                logutil.debug(f"[gui] grenade status error: {e}")
             try:
                 self._update_hover_popup()
             except Exception as e:
@@ -640,22 +870,29 @@ class NERON_GUI:
                         self._refresh_cfg_list()
                     except Exception as e:
                         logutil.debug(f"[gui] cfg list refresh failed: {e}")
-            dpg.render_dearpygui_frame()
-        # Последняя правка из окна могла ещё висеть в отложенном сохранении
-        # главного модуля этого процесса - записываем до закрытия.
+            try:
+                dpg.render_dearpygui_frame()
+            except Exception as e:
+                # Окно закрыли посреди кадра (WM_CLOSE/hover-попап) - кадр
+                # может бросить. Не даём этому убить GUI до флага ниже.
+                logutil.debug(f"[gui] render error: {e}")
+        # Последняя правка из окна могла ещё висеть в отложенном сохранении главного модуля этого процесса
+        # - записываем до закрытия.
         try:
             self.config._flush()
         except Exception:
             pass
-        dpg.destroy_context()
-        # Окно настроек закрыто штатно (Alt+F4/крестик WM_CLOSE). Сообщаем
-        # главному процессу: он вернёт FOV/вспышку/glow, сохранит конфиг и
-        # погасит воркеры. Без флага закрытие GUI оставляло чит в фоне.
+        # Окно настроек закрыто (Alt+F4/крестик WM_CLOSE) - сообщаем главному процессу ДО destroy_context:
+        # он может бросить, а без флага main.py оставался жить в фоне вечно (сиротские…
         try:
             if self.flags is not None:
                 self.flags["gui_closed_ts"] = time.time()
         except Exception:
             pass
+        try:
+            dpg.destroy_context()
+        except Exception as e:
+            logutil.debug(f"[gui] destroy_context error: {e}")
 
     def _sync_external(self):
         """Подтягивает в галочки значения, изменённые вне GUI (общий движок
@@ -674,6 +911,19 @@ class NERON_GUI:
                     dpg.set_value(tag, want)
             except Exception:
                 pass
+        # Редактор положения ESP: галочки элементов, изменённые в его окне
+        # (отдельный процесс), подтягиваем из того же снапшота.
+        if not self._esp_sync_tags:
+            for item, reg in list(self._widget_reg.items()):
+                if reg[1] is bool and reg[0] in _ESP_SYNC_KEYS:
+                    self._esp_sync_tags[reg[0]] = item
+        for key, tag in list(self._esp_sync_tags.items()):
+            try:
+                want = bool(snap.get(key, False))
+                if bool(dpg.get_value(tag)) != want:
+                    dpg.set_value(tag, want)
+            except Exception:
+                pass
         # Мультипозиционные тогглы (хоткей перебирает строковое значение)
         for key, tag in list(self._sync_mode_tags.items()):
             try:
@@ -685,6 +935,9 @@ class NERON_GUI:
                 pass
         if self._sync_mode_tags:
             self._update_noscope_panel()
+        # Галочка "широкий FOV на 1-м зуме" зависит от снятия чёрноты скопа,
+        # которое может переключить хоткей (без вызова из _on_widget_change).
+        self._update_wide_zoom_panel()
 
     def _check_config_ts(self):
         """Смена config_ts (профиль применён кнопкой или хоткеем) ->
@@ -756,17 +1009,18 @@ class NERON_GUI:
         self._redraw_crosshair_preview()
         # Видимость подвкладки "Точка ноускопа" по режиму
         self._update_noscope_panel()
+        # Видимость галочки "широкий FOV на 1-м зуме" по снятию чёрноты
+        self._update_wide_zoom_panel()
         # ...и блока пользовательских цветов обводки (режим "Пользовательские")
         self._update_glow_panel()
-        # Задержка триггера: блоки по режиму + перестройка таблицы
-        # "дистанция -> задержка" из профиля (строки таблицы - динамические,
-        # в _widget_reg их нет).
+        # Задержка триггера: блоки по режиму + перестройка таблицы "дистанция -> задержка" из профиля
+        # (строки таблицы - динамические, в _widget_reg их нет).
         self._update_trigger_delay_panels()
         self._rebuild_delay_rows(self._delay_rows_from_config())
         # Тиммейт-галочки триггера: активность/сброс по профилю
         self._update_trigger_team_panels()
 
-    def _on_toggle_spectators(self, sender, value):
+    def _on_toggle_spectators(self, sender, value, user_data=None):
         self._config_set("EnableShowSpectators", bool(value))
 
     def _on_toggle_active_list(self, sender, value):
@@ -781,8 +1035,8 @@ class NERON_GUI:
         self._config_set("EnableActiveList", on)
         self._config_set("ActiveListVisible", on)
 
-    def _on_exit_clicked(self):
-        """Кнопка «Выход»: просим главный процесс корректно погасить чит.
+    def _on_exit_clicked(self, sender=None, app_data=None, user_data=None):
+        """Крестик в заголовке окна: просим главный процесс погасить чит.
 
         Главный процесс возвращает в игру FOV/вспышку/glow, сохраняет
         конфиг и завершает воркеры (main.py::_clean_exit), затем умирает
@@ -795,56 +1049,140 @@ class NERON_GUI:
         except Exception as e:
             logutil.debug(f"[gui] exit request failed: {e}")
 
+    def _build_corners(self):
+        """Красные уголки-скобки по четырём углам окна проекта.
+
+        Рисуются на ОТДЕЛЬНОМ фронт-слое: фон/титлбар/чёрная панель
+        закрывают back-слой, поэтому уголки обязаны быть поверх окна.
+        Слой статичный - заполняется один раз, кадры его не пересоздают."""
+        if self.corners_dl is None:
+            return
+        W, H = self.viewport_width, self.viewport_height
+        col = self.palette["red_border"]
+        faint = (236, 64, 88, 90)
+        L = 26
+        gap = 5
+        # Уголки - СНАРУЖИ окна: само окно ужато на 3 px с каждой стороны (см. build_ui, CORNER_INSET), и
+        # его кромка проходит по x/y = 3 и W-3/H-3.
+        for (x, y, dx, dy) in ((1, 1, 1, 1),
+                               (W - 2, 1, -1, 1),
+                               (1, H - 2, 1, -1),
+                               (W - 2, H - 2, -1, -1)):
+            # Основная Г-скобка (толстая) + тонкая внутренняя параллель:
+            # уголок читается на почти чёрном фоне и не выглядит обрезком.
+            dpg.draw_line((x, y), (x + dx * L, y), color=col, thickness=3.0,
+                          parent=self.corners_dl)
+            dpg.draw_line((x, y), (x, y + dy * L), color=col, thickness=3.0,
+                          parent=self.corners_dl)
+            dpg.draw_line((x + dx * gap, y + dy * gap),
+                          (x + dx * (L + gap), y + dy * gap),
+                          color=faint, thickness=1.0,
+                          parent=self.corners_dl)
+            dpg.draw_line((x + dx * gap, y + dy * gap),
+                          (x + dx * gap, y + dy * (L + gap)),
+                          color=faint, thickness=1.0,
+                          parent=self.corners_dl)
+
     def _build_background(self):
-        """Градиент вьюпорта (фиолетовый верх -> чёрный низ) позади окна +
-        акцентная линия под титлбаром. viewport_drawlist(front=False):
-        без клиппинга, в layout окна не участвует."""
+        """Фон вьюпорта: почти чёрный градиент + акцентная линия под титлбаром.
+
+        Рисуется ОДНОЙ текстурой на весь вьюпорт (viewport_drawlist(front=False):
+        без клиппинга, в layout окна не участвует). Раньше градиент собирался
+        из H полос draw_rectangle по 1px, а линия - из 24 прямоугольников: в
+        8-битном цвете шаги квантования образовывали отчётливые полосы, которые
+        пользователь видел как "переходы между оттенками" (13.12).
+        В текстуре цвет каждого пикселя смешан ordered-дизерингом (64 страты,
+        порядок по строкам - латинский квадрат, амплитуда ±0.5 LSB): ступени
+        квантования превращаются в мягкий переход, а не в зерно (случайный
+        шум ±2/±1 убирали в v8.4.2/v8.4.3 именно за зернистость)."""
         with dpg.viewport_drawlist(front=False) as dl:
             self.bg_dl = dl
             W, H = self.viewport_width, self.viewport_height
-            # Плавный градиент: одна полоса на пиксель (H полос по 1px). 8-битный
-            # цвет всё равно даёт видимые ступени (бандинг): шаг ~0.3/255 на
-            # полосу - соседние полосы совпадают, скачок на 1/255 каждые
-            # несколько пикселей образует полосы на больших участках фона.
-            # Дизеринг (v8.4.2 ±2, v8.4.3 ±1) убран: зерно видно даже ±1 на
-            # тёмном фоне. 8 бит на канал физически дают ступени (бандинг),
-            # полосы 1px - самые мягкие из возможных; дизеринг заменяется
-            # лёгкими переходами 1/255 каждые ~3px.
-            bands = H
+            try:
+                tag = self._bg_texture(W, H)
+                dpg.draw_image(tag, (0, 0), (W, H))
+                return
+            except Exception as e:
+                # Фолбэк: сплошная заливка и линия полосами (без дизеринга),
+                # чтобы окно не осталось без фона при сбое текстуры.
+                try:
+                    logutil.debug(f"[gui] bg texture failed: {e}")
+                except Exception:
+                    pass
             top = self.palette["bg_top"]
-            bot = self.palette["bg_bottom"]
-            for i in range(bands):
-                t = i / max(1, bands - 1)
-                r = max(0, min(255, round(self.lerp(top[0], bot[0], t))))
-                g = max(0, min(255, round(self.lerp(top[1], bot[1], t))))
-                b = max(0, min(255, round(self.lerp(top[2], bot[2], t))))
-                dpg.draw_rectangle(
-                    (0, i),
-                    (W, i + 1),
-                    color=(0, 0, 0, 0),
-                    fill=(r, g, b, 255),
-                    thickness=0.0,
-                )
-            # Акцентная линия под титлбаром: титлбар ~28px + зазор
-            # WindowPadding(0,16) = 44; линия на 36 видна в зазоре и
-            # находится ВЫШЕ контента окна (панель/таб-хедеры 44+).
+            mid = ((top[0] + 1) // 2, (top[1] + 1) // 2, (top[2] + 1) // 2)
+            dpg.draw_rectangle((0, 0), (W, H), color=(0, 0, 0, 0),
+                               fill=mid + (255,), thickness=0.0)
             x0, x1, y = 16, W - 16, 36
-            lbands = 24
             lc = self.palette["accent"][:3]
             rc = self.palette["accent_red"][:3]
-            bw = (x1 - x0) / float(lbands)
-            for i in range(lbands):
-                t = i / max(1, lbands - 1)
-                r = int(round(self.lerp(lc[0], rc[0], t)))
-                g = int(round(self.lerp(lc[1], rc[1], t)))
-                b = int(round(self.lerp(lc[2], rc[2], t)))
+            for i in range(24):
+                t = i / 23.0
+                col = (int(round(self.lerp(lc[0], rc[0], t))),
+                       int(round(self.lerp(lc[1], rc[1], t))),
+                       int(round(self.lerp(lc[2], rc[2], t))), 255)
                 dpg.draw_rectangle(
-                    (x0 + i * bw, y),
-                    (x0 + (i + 1) * bw + 1, y + 2),
-                    color=(0, 0, 0, 0),
-                    fill=(r, g, b, 255),
-                    thickness=0.0,
-                )
+                    (x0 + i * (x1 - x0) / 24.0, y),
+                    (x0 + (i + 1) * (x1 - x0) / 24.0 + 1, y + 2),
+                    color=(0, 0, 0, 0), fill=col, thickness=0.0)
+
+    def _bg_texture(self, W, H):
+        """Текстура фона WxH (RGBA, 0-255) с ordered-дизерингом.
+
+        Цвет пикселя = линейный градиент bg_top->bg_bottom по Y плюс порог
+        строки из _dither_row(y) в диапазоне (-0.5, 0.5): при шаге квантования
+        1/255 соседние значения перемешиваются в долях, пропорциональных
+        дробной части, - граница полосы размывается вместо резкой ступени.
+
+        Акцентная линия под титлбаром (y=36, 2px) запекается в ту же текстуру:
+        один draw_image вместо 24 прямоугольников с шагом ~7 единиц цвета.
+        Текстура 1:1 с вьюпортом: растяжение фильтровало бы дизеринг.
+        """
+        top = self.palette["bg_top"]
+        bot = self.palette["bg_bottom"]
+        acc = self.palette["accent"][:3]
+        acc_red = self.palette["accent_red"][:3]
+        line_y, line_h = 36, 2
+        x0, x1 = 16, W - 16
+        clamp = _clamp255
+
+        data = []
+        for y in range(H):
+            row_thr = _BAYER_THR[y % 8]
+            if line_y <= y < line_y + line_h:
+                for x in range(W):
+                    if not (x0 <= x < x1):
+                        data.extend((0, 0, 0, 255))
+                        continue
+                    t = (x - x0) / float(max(1, x1 - x0 - 1))
+                    d = row_thr[x % 8]
+                    data.extend((
+                        clamp(acc[0] + (acc_red[0] - acc[0]) * t + d),
+                        clamp(acc[1] + (acc_red[1] - acc[1]) * t + d),
+                        clamp(acc[2] + (acc_red[2] - acc[2]) * t + d),
+                        255,
+                    ))
+                continue
+            t = y / float(H - 1)
+            rb = top[0] + (bot[0] - top[0]) * t
+            gb = top[1] + (bot[1] - top[1]) * t
+            bb = top[2] + (bot[2] - top[2]) * t
+            # В строке цвет зависит только от x % 8 (сдвиг порога), поэтому
+            # считаем 8 вариантов и тайлим их по всей ширине.
+            lut = [(clamp(rb + row_thr[c]), clamp(gb + row_thr[c]),
+                    clamp(bb + row_thr[c]), 255) for c in range(8)]
+            pattern = [lut[x % 8] for x in range(W)]
+            for px in pattern:
+                data.extend(px)
+
+        tag = dpg.generate_uuid()
+        # DPG ждёт НОРМАЛИЗОВАННЫЕ float 0..1 (не байты 0..255): при 0..255 каждое значение > 1 зажималось
+        # в 1.0 и вся текстура выходила белой.
+        with dpg.texture_registry(show=False):
+            dpg.add_static_texture(width=W, height=H,
+                                   default_value=[v / 255.0 for v in data],
+                                   tag=tag)
+        return tag
 
     def _bind_tab(self, tab, label):
         """Регистрирует вкладку: привязка рамок + карта для колбэка."""
@@ -856,15 +1194,26 @@ class NERON_GUI:
         if self._active_tab is None:
             self._active_tab = tab
 
+    @contextmanager
+    def _tab_page(self, label):
+        """Страница субвкладки (дизайн v9). Замена dpg.tab: скрытый
+        child_window в правой области, видимостью управляет сайдбар.
+        Внутри - обычные карточки _tab_card; высота -1 и скролл дают
+        поведение прежней вкладки таб-бара."""
+        with dpg.child_window(width=-1, height=-1, border=False,
+                              show=False) as page:
+            self._bind_tab(page, label)
+            yield page
+
     def _setup_categories(self):
         """Группировка вкладок по категориям левой панели. Порядок списка
-        должен совпадать с порядком построения в build_ui (порядок табов в
-        таб-баре определяется порядком создания)."""
+        задаёт порядок кнопок субвкладок под категорией (дизайн v9)."""
         L = self._tab_by_label.get
         self._cat_tabs = {
             "Стрельба":     [L("Aimbot"), L("Контроль отдачи"), L("Triggerbot")],
-            "Визуал":       [L("ESP & Visuals"), L("Цвета"), L("Обводка"), L("Кастомный прицел")],
-            "Прочее":       [L("Бхоп"), L("Прочее"), L("Оверлей"), L("Активные функции")],
+            "Визуал":       [L("ESP & Visuals"), L("Цвета"), L("Обводка"),
+                             L("Кастомный прицел"), L("Помощник гранат")],
+            "Прочее":       [L("Прочее"), L("Бхоп"), L("Оверлей"), L("Активные функции")],
             "Конфигурации": [L("Конфигурации")],
         }
         self._cat_tabs = {c: [t for t in ts if t is not None]
@@ -872,63 +1221,126 @@ class NERON_GUI:
         for cat, tabs in self._cat_tabs.items():
             if tabs and cat not in self._cat_last:
                 self._cat_last[cat] = tabs[0]
+        self._build_subtab_buttons()
+
+    def _build_subtab_buttons(self):
+        """Создать кнопки субвкладок внутри группы своей категории.
+
+        Вызывается один раз после построения всех страниц: страницы уже
+        зарегистрированы в _tab_by_label, а группы в сайдбаре - в _cat_subs.
+        """
+        labels = {tag: label for label, tag in self._tab_by_label.items()}
+        for cat, tabs in self._cat_tabs.items():
+            container = self._cat_subs.get(cat)
+            if container is None:
+                continue
+            for tab in tabs:
+                try:
+                    btn = dpg.add_button(
+                        label=labels.get(tab, "?"), width=-1, parent=container,
+                        callback=self._on_subtab, user_data=(cat, tab))
+                except Exception as e:
+                    logutil.debug(f"[gui] subtab button failed for {cat}: {e}")
+                    continue
+                self._sub_buttons[tab] = btn
+                if self.sub_off_theme is not None:
+                    try:
+                        dpg.bind_item_theme(btn, self.sub_off_theme)
+                    except Exception:
+                        pass
+            # Низ группы субвкладок: только здесь нужен визуальный край - ниже пойдёт кнопка следующей
+            # категории, и без линии список субвкладок читался как её продолжение.
+            try:
+                # Расстояние до линии задаёт ItemSpacing темы сайдбара
+                # (8 px сверху и снизу) - спейсеры здесь только добавляли.
+                dpg.add_separator(parent=container)
+            except Exception:
+                pass
 
     def _on_category(self, sender, app_data, user_data):
         self._apply_category(user_data)
 
+    def _on_subtab(self, sender, app_data, user_data):
+        """Клик по субвкладке в сайдбаре: показать её страницу."""
+        try:
+            cat, tab = user_data
+        except Exception:
+            return
+        self._set_active_tab(tab, cat)
+
+    def _set_active_tab(self, tab, cat=None):
+        """Показать одну страницу, скрыть остальные, подсветить её кнопку."""
+        if tab not in self._tab_tags:
+            return
+        for t in self._tab_tags:
+            try:
+                dpg.configure_item(t, show=(t == tab))
+            except Exception:
+                pass
+        for t, btn in self._sub_buttons.items():
+            try:
+                dpg.bind_item_theme(
+                    btn, self.sub_on_theme if t == tab else self.sub_off_theme)
+            except Exception:
+                pass
+        if cat is None:
+            for c, tabs in self._cat_tabs.items():
+                if tab in tabs:
+                    cat = c
+                    break
+        if cat is not None:
+            self._cat_last[cat] = tab
+        if tab != self._active_tab:
+            self._active_tab = tab
+            self._frame_sig = None  # принудительная перерисовка рамок
+
+    def _cat_spacer_h(self, n_subs):
+        """Высота спейсера между субвкладками и котом.
+
+        Считается по фактическому числу раскрытых субвкладок (шаг 32px -
+        измеренная разница между кнопками), поэтому кот стоит на одном
+        месте при любой категории. При n=5 (самая длинная, «Визуал»)
+        результат совпадает с прежней формулой «резерв под 5 кнопок»."""
+        cat_h = self._cat_h or 144
+        # 39: запас под линию внизу суб-группы (расстояния вокруг неё даёт
+        # ItemSpacing темы) и нижний отступ.
+        subs = 39 + 32 * int(n_subs)
+        return max(12, int(self._cat_area_h - self._cat_head_h
+                           - subs - cat_h - 24))
+
     def _apply_category(self, cat):
-        """Показывает субвкладки категории, скрывает остальные, активирует
-        последнюю выбранную в этой категории (при старте - первую)."""
+        """Раскрывает субвкладки категории под её кнопкой, скрывает
+        остальные группы, активирует последнюю выбранную в этой категории
+        страницу (при старте - первую)."""
         if cat not in self._cat_tabs:
             return
         self._active_cat = cat
-        for c, tabs in self._cat_tabs.items():
-            on = (c == cat)
-            for t in tabs:
-                try:
-                    dpg.configure_item(t, show=on)
-                except Exception:
-                    pass
+        if self._cat_spacer is not None:
+            try:
+                dpg.configure_item(
+                    self._cat_spacer,
+                    height=self._cat_spacer_h(len(self._cat_tabs.get(cat, []))))
+            except Exception:
+                pass
+        for c, subs in self._cat_subs.items():
+            try:
+                dpg.configure_item(subs, show=(c == cat))
+            except Exception:
+                pass
+        for c in self._cat_tabs:
             btn = self._cat_buttons.get(c)
             if btn is not None:
                 try:
                     dpg.bind_item_theme(
-                        btn, self.cat_on_theme if on else self.cat_off_theme)
+                        btn, self.cat_on_theme if c == cat else self.cat_off_theme)
                 except Exception:
                     pass
         want = self._cat_last.get(cat) or self._cat_tabs[cat][0]
-        try:
-            dpg.set_value(self._tab_bar_id, want)
-        except Exception:
-            pass
-        if want != self._active_tab:
-            self._active_tab = want
-            self._frame_sig = None
-
-    def _on_tab_change(self, sender, app_data, user_data):
-        # app_data в разных сборках DPG: тег вкладки или её label. Валидируем оба.
-        tab = app_data
-        if tab not in self._tab_tags:
-            tab = self._tab_by_label.get(str(tab), self._active_tab)
-        if tab != self._active_tab:
-            self._active_tab = tab
-            self._frame_sig = None  # принудительная перерисовка рамок
-        # Запомнить выбор субвкладки в текущей категории (дизайн v8.1)
-        if tab in self._tab_tags and self._cat_tabs:
-            for cat, tabs in self._cat_tabs.items():
-                if tab in tabs:
-                    self._cat_last[cat] = tab
-                    break
+        self._set_active_tab(want, cat)
 
     def _active_tab_resolved(self):
-        """Активная вкладка. Приоритет: прямой опрос значения таб-бара
-        (если сборка его отдаёт), затем колбэк. Оба валидируются по тегам."""
-        try:
-            v = dpg.get_value(self._tab_bar_id)
-            if v in self._tab_tags:
-                return v
-        except Exception:
-            pass
+        """Активная страница (дизайн v9: без таб-бара - значение ведёт
+        навигация сайдбара, отдельного опроса виджета нет)."""
         return self._active_tab
 
     def _register_frame(self, item):
@@ -992,6 +1404,33 @@ class NERON_GUI:
         except Exception:
             pass
 
+    def _update_grenade_status(self):
+        """Индикатор помощника гранат: есть ли геометрия карты (раз в 2 с).
+
+        Без BVH дуга рисуется, но точки приземления нет - так и пишем,
+        чтобы отсутствие метки не выглядело поломкой."""
+        if getattr(self, "_grenade_cache_text", None) is None:
+            return
+        now = time.time()
+        if now - getattr(self, "_grenade_status_ts", 0.0) < 2.0:
+            return
+        self._grenade_status_ts = now
+        try:
+            from features.bvh.map_loader import LOADER
+            bvh = LOADER.current_bvh()
+            name = getattr(LOADER, "map_name", None)
+        except Exception:
+            bvh, name = None, None
+        if bvh is not None:
+            txt = "загружена%s - отскоки и детонация считаются" % (
+                (" (%s)" % name) if name else "")
+        else:
+            txt = "нет кэша карты - только плоский пол (без стен и отскоков)"
+        try:
+            dpg.set_value(self._grenade_cache_text, txt)
+        except Exception:
+            pass
+
     def _update_frames(self):
         """Красные рамки карточек АКТИВНОЙ вкладки. frames_dl - фронт-слой.
         Только активная вкладка, дедуп совпадающих rect, принудительная
@@ -1017,13 +1456,24 @@ class NERON_GUI:
             # Неудаённое удаление = накопление прямоугольников: пропуск цикла
             logutil.debug(f"[gui] frames clear failed: {e}")
             return
-        # Смещение рамок на позицию правой области (таб-бар): локальные
-        # rect карточек считаются от неё, на фронт-слое вьюпорта без
-        # поправки рамки рисовались прижатыми к левому краю окна (v8.3).
+        # Смещение рамок на позицию правой области (таб-бар): локальные rect карточек считаются от неё, на
+        # фронт-слое вьюпорта без поправки рамки рисовались прижатыми к левому краю окна…
         try:
             ra_pos = dpg.get_item_pos(getattr(self, "_right_area", None))
         except Exception:
             ra_pos = (0, 0)
+        # v9: карточки теперь лежат в child_window страницы субвкладки (раньше - прямо в табе). Позиция
+        # страницы тоже относительная, добавляем её, иначе рамки съезжают на отступ страницы.
+        try:
+            pg = dpg.get_item_pos(active)
+            ra_pos = (ra_pos[0] + pg[0], ra_pos[1] + pg[1])
+        except Exception:
+            pass
+        try:
+            rp = dpg.get_item_pos(ROOT_TAG)
+            ra_pos = (ra_pos[0] + rp[0], ra_pos[1] + rp[1])
+        except Exception:
+            pass
         for (x0, y0), (x1, y1) in sig:
             dpg.draw_rectangle(
                 (x0 + ra_pos[0], y0 + ra_pos[1]), (x1 + ra_pos[0], y1 + ra_pos[1]),
@@ -1032,12 +1482,9 @@ class NERON_GUI:
                 parent=self.frames_dl,
             )
 
-    # ==================== Hover-попап тоггл-хоткеев ====================
-    # Наведение на галочку зарегистрированной функции -> маленькое окно
-    # справа от курсора: подпись функции, кнопка-бинд (пишет
-    # ToggleKey_<фича>), сброс. Позиция от координат мыши. Пока попап
-    # показан, focus_item держит его НАД root: клик по чекбоксу поднимает
-    # root в z-order, без фокуса попап уходил за текст.
+    # --- Hover-попап тоггл-хоткеев ---
+    # Наведение на галочку зарегистрированной функции -> маленькое окно справа от курсора: подпись
+    # функции, кнопка-бинд (пишет ToggleKey_<фича>), сброс. Позиция от координат мыши.
 
     def _build_hover_popup(self):
         with dpg.window(
@@ -1052,7 +1499,7 @@ class NERON_GUI:
         ) as popup:
             self._hover_title = dpg.add_text("", color=self.palette["text_muted"])
             self._hover_desc = dpg.add_text(
-                "", color=self.palette["text_subtle"], wrap=210, show=False)
+                "", color=self.palette["text_subtle"], wrap=250, show=False)
             self._hover_spacer = dpg.add_spacer(height=2)
             self._hover_bind_btn = dpg.add_button(
                 label=self._key_label(0),
@@ -1090,9 +1537,7 @@ class NERON_GUI:
         except Exception:
             return
 
-        # Зажатая кнопка мыши: попап полностью замирает. Раньше фокус и
-        # позиция дёргались каждый кадр ПОСРЕДИ клика - DPG сбрасывал
-        # active-id чекбокса, и клик отменялся до отпускания кнопки.
+        # Зажатая кнопка мыши: попап полностью замирает.
         try:
             if dpg.is_mouse_button_down(0):
                 if self._hover_open_key is not None:
@@ -1132,11 +1577,9 @@ class NERON_GUI:
                 self._hover_current_key = key if bindable else None
                 self._hover_show_at = now + 1.0
                 desc = toggle_registry.DESCRIPTIONS.get(key, "")
-                # Для строк с биндом описание не показываем: попап и без
-                # него раздут (жалоба 18.11 - «слишком много текста под
-                # биндом»). Описание остаётся только у настроек без
-                # хоткея, где это единственное пояснение.
-                show_desc = bool(desc) and not bindable
+                # Пояснения живут в попапе у курсора, а не в карточке: раньше для строк с биндом описание
+                # скрывалось, теперь показывается всегда - интерфейс настроек остаётся чистым.
+                show_desc = bool(desc)
                 try:
                     dpg.set_value(self._hover_title, label)
                     dpg.set_value(self._hover_desc, desc)
@@ -1174,12 +1617,12 @@ class NERON_GUI:
                         r = self._hover_target_rect
                         if r is not None:
                             (x0, y0), (x1, y1) = r
-                            px = min(x1 + 8, self.viewport_width - 226)
-                            py = max(4, min(y0, self.viewport_height - 132))
+                            px = min(x1 + 8, self.viewport_width - self.CORNER_INSET - 272)
+                            py = max(4, min(y0, self.viewport_height - 240))
                             dpg.set_item_pos(self._hover_popup, (px, py))
                         else:
-                            px = min(mx + 14, self.viewport_width - 226)
-                            py = max(4, min(my - 10, self.viewport_height - 132))
+                            px = min(mx + 14, self.viewport_width - self.CORNER_INSET - 272)
+                            py = max(4, min(my - 10, self.viewport_height - 240))
                             dpg.set_item_pos(self._hover_popup, (px, py))
                         dpg.configure_item(self._hover_popup, show=True)
                         # Не фокусим попап, чтобы текст функций не оказывался сверху при клике по чекбоксу
@@ -1203,9 +1646,8 @@ class NERON_GUI:
                 for x in range(w * scale):
                     rx = x // scale
                     on = rx < len(row) and row[rx] == "#"
-                    # Важно: плоский список чисел, а НЕ список кортежей:
-                    # список кортежей в этой сборке DPG роняет рендер на
-                    # уровне C (ACCESS_VIOLATION). int 0..255 - работает.
+                    # Важно: плоский список чисел, а НЕ список кортежей: список кортежей в этой сборке DPG роняет
+                    # рендер на уровне C (ACCESS_VIOLATION). int 0..255 - работает.
                     data.extend((255, 255, 255, 255) if on else (0, 0, 0, 0))
             tag = dpg.generate_uuid()
             with dpg.texture_registry(show=False):
@@ -1220,6 +1662,10 @@ class NERON_GUI:
         self._build_background()
         with dpg.viewport_drawlist(front=True) as fdl:
             self.frames_dl = fdl
+        # Уголки окна - отдельный статичный фронт-слой (см. _build_corners).
+        with dpg.viewport_drawlist(front=True) as cdl:
+            self.corners_dl = cdl
+        self._build_corners()
 
         # Текстура пиксельного кота (белый, без сглаживания - ближайший
         # сосед: масштаб подбирается в _cat_texture_build)
@@ -1228,13 +1674,18 @@ class NERON_GUI:
 
         with dpg.window(
             label="NERON_CAT - developed by Releotkamaza",
-            width=self.viewport_width,
-            height=self.viewport_height,
+            pos=(self.CORNER_INSET, self.CORNER_INSET),
+            width=self.viewport_width - 2 * self.CORNER_INSET,
+            height=self.viewport_height - 2 * self.CORNER_INSET,
             no_move=True,
             no_resize=True,
-            no_close=True,
+            no_close=False,
             no_collapse=True,
+            # no_bring_to_front_on_focus: клик по любому элементу окна (чекбокс, ползунок) НЕ поднимает
+            # главное окно над hover-попапом.
+            no_bring_to_front_on_focus=True,
             tag=ROOT_TAG,
+            on_close=self._on_exit_clicked,
         ) as root:
             self.root_window = root
             try:
@@ -1260,49 +1711,50 @@ class NERON_GUI:
                             self._cat_buttons[cat] = b
                             if self.cat_off_theme is not None:
                                 dpg.bind_item_theme(b, self.cat_off_theme)
-                    # Кот прижат к низу панели: панель фиксированной высоты,
-                    # категории - сверху, между ними spacer. Вправо на 16px:
-                    # (ширина панели 160 - кот 128) / 2 - кот по центру.
-                    # PANEL_TOP_OFFSET=61: 28 титлбар + 16 WindowPadding(root)
-                    # + 17 эмпирическая дельта высоты контента child (замер
-                    # v8.3: панель 719px при вьюпорте 780). Без поправки кот
-                    # обрезался снизу (проверено: низ кота 786 > низ панели
-                    # 763, scroll_max панели 23px).
+                            # Группа субвкладок ЭТОЙ категории: кнопки в неё добавит _build_subtab_buttons, видимость - только
+                            # у раскрытой категории (_apply_category).
+                            with dpg.group(indent=14) as subg:
+                                self._cat_subs[cat] = subg
+                    # Кот прижат к низу панели: панель фиксированной высоты, категории - сверху, между ними spacer.
+                    # Вправо на 16px: (ширина панели 160 - кот 128) / 2 - кот по центру.
                     pad = 14
                     cat_h = self._cat_h or 144
                     head = 4 * 34 + 3 * 8 + pad          # 4 кнопки + спейсинги
-                    area_h = self.viewport_height - 61
-                    spacer = area_h - head - cat_h - 24
-                    dpg.add_spacer(height=max(12, int(spacer)))
+                    # Резерв под раскрытые субвкладки считается не «по самой длинной категории», а по фактическому
+                    # числу кнопок активной категории: иначе кот уезжал вверх/вниз на 32px за каждую…
+                    self._cat_head_h = head
+                    self._cat_area_h = self.viewport_height - 61
+                    self._cat_spacer = dpg.add_spacer(
+                        height=self._cat_spacer_h(
+                            len(self._cat_tabs.get(self._active_cat, []))))
                     if self._cat_tex_tag is not None:
                         with dpg.group(horizontal=True):
                             dpg.add_spacer(width=16)
                             dpg.add_image(self._cat_tex_tag,
                                           width=self._cat_w, height=self._cat_h)
 
-                # --- Правая область: таб-бар с субвкладками категории ---
+                # --- Правая область: страница активной субвкладки ---
                 with dpg.child_window(
                     width=-1,
                     height=-1,
                     border=False,
                 ) as right_area:
                     self._right_area = right_area
-                    with dpg.tab_bar(callback=self._on_tab_change) as tbar:
-                        self._tab_bar_id = tbar
-                        # Порядок построения = порядок субвкладок внутри
-                        # категорий (см. _setup_categories).
-                        self._build_tab_aimbot()
-                        self._build_tab_recoil()
-                        self._build_tab_triggerbot()
-                        self._build_tab_visuals()
-                        self._build_tab_colors()
-                        self._build_tab_glow()
-                        self._build_tab_crosshair()
-                        self._build_tab_bhop()
-                        self._build_tab_misc()
-                        self._build_tab_overlay()
-                        self._build_tab_active_list()
-                        self._build_tab_configs()
+                    # Порядок построения = порядок субвкладок внутри категорий (см. _setup_categories). Каждая
+                    # страница - скрытый child_window; горизонтального таб-бара нет.
+                    self._build_tab_aimbot()
+                    self._build_tab_recoil()
+                    self._build_tab_triggerbot()
+                    self._build_tab_visuals()
+                    self._build_tab_colors()
+                    self._build_tab_glow()
+                    self._build_tab_crosshair()
+                    self._build_tab_grenade()
+                    self._build_tab_misc()
+                    self._build_tab_bhop()
+                    self._build_tab_overlay()
+                    self._build_tab_active_list()
+                    self._build_tab_configs()
 
         self._setup_categories()
         self._apply_category(self._active_cat)
@@ -1338,7 +1790,7 @@ class NERON_GUI:
         return content
 
     def _build_tab_aimbot(self):
-        with dpg.tab(label="Aimbot") as tab:
+        with self._tab_page("Aimbot") as tab:
             self._bind_tab(tab, "Aimbot")
             card = self._tab_card("Настройки Aimbot'а", "Облегчение наведения на противников.")
             self._config_checkbox("Включение Aimbot'а", "EnableAimbot", parent=card)
@@ -1369,76 +1821,103 @@ class NERON_GUI:
             self._config_slider_float("Изгиб траектории («ветер»)", "AimbotWind", 0.35, 0.0, 2.0, parent=card, format="%.2f")
 
     def _build_tab_visuals(self):
-        with dpg.tab(label="ESP & Visuals") as tab:
+        with self._tab_page("ESP & Visuals") as tab:
             self._bind_tab(tab, "ESP & Visuals")
             card = self._tab_card("ESP & Visuals", "Настройки ESP и вывода информации.")
-            self._esp_master_cb = self._config_checkbox("Включение ESP", "EnableESP", default=True, parent=card)
+            with dpg.group(horizontal=True, horizontal_spacing=14,
+                           parent=card) as _esp_toprow:
+                self._esp_master_cb = self._config_checkbox(
+                    "Включение ESP", "EnableESP", default=True,
+                    parent=_esp_toprow)
+                self._esp_editor_btn = dpg.add_button(
+                    label="Редактор положения…",
+                    callback=self._open_esp_layout_editor)
             dpg.add_spacer(height=6, parent=card)
 
             with dpg.group(horizontal=True, horizontal_spacing=18, parent=card):
-                # 0.28/0.60 (было 0.34/0.54): child_window с no_scrollbar
-                # КЛИПАЕТ контент по правой кромке, а лейбл слайдера рисуется
-                # СПРАВА от бара и в ширину width не входит. При 0.54 контент
-                # правой колонки = 0.54*900 - 2*WindowPadding(16) - 2*border(1)
-                # = 452px, а слайдер «Экстраполяция ESP (мс)» с лейблом занимал
-                # 512px -> лейблы обрезались (замер по item rect живого GUI).
-                # Левой колонке 0.28 хватает с запасом: самый широкий её
-                # элемент 189px при контенте 218px.
-                # Колонки от content_w (ширина окна минус панель категорий):
-                # левая чуть шире самого широкого элемента (189px), правая
-                # растягивается на остаток (width=-1).
-                # Колонки - обычные группы (не child_window): child_window в
-                # горизонтальной группе растягивается на ВСЮ доступную
-                # высоту ряда (замер: 623px вместо ~170 контента), из-за
-                # этого слайдеры «Толщина линий» выталкивались за нижнюю
-                # кромку карточки и пропадали (фикс v8.3). Группа растёт
-                # по контенту и не клипает лейблы (нет собственных границ).
+                # Колонки от content_w (ширина окна минус панель категорий): левая чуть шире самого широкого
+                # элемента (189px), правая растягивается на остаток (width=-1).
                 left_col = dpg.add_group()
                 right_col = dpg.add_group()
 
-                dpg.add_text("Renderers", color=self.palette["text_muted"], parent=left_col)
-                # Один вертикальный столбец: child_window клипает лейблы по
-                # правой кромке, горизонтальный сплит внутри колонки оставлял
-                # правому подстолбцу ~160px - длинные лейблы обрезались.
-                self._config_checkbox("Skeleton", "EnableESPSkeletonRendering", parent=left_col)
-                self._config_checkbox("Box", "EnableESPBoxRendering", parent=left_col)
+                dpg.add_text("Рендер", color=self.palette["text_muted"], parent=left_col)
+                # Один вертикальный столбец: child_window клипает лейблы по правой кромке, горизонтальный сплит
+                # внутри колонки оставлял правому подстолбцу ~160px - длинные лейблы обрезались.
+                self._config_checkbox("Скелет", "EnableESPSkeletonRendering", parent=left_col)
+                self._config_checkbox("Рамка", "EnableESPBoxRendering", parent=left_col)
                 self._config_checkbox("Проверка на видимость", "ESP_VisibleCheckBox", parent=left_col)
                 self._config_checkbox("Трейсеры", "EnableESPTracerRendering", parent=left_col)
                 self._config_checkbox("Проверка на тиммейта", "EnableESPTeamCheck", parent=left_col)
+                # C4 на земле - мировая иконка по проекции C4, а не слот у
+                # бокса игрока: ей место в «Рендере», а не в «Текстах и иконках».
+                self._config_checkbox("C4 на земле", "EnableESPBombGround",
+                                      parent=left_col)
 
-                dpg.add_text("Визуал и толщина", color=self.palette["text_muted"], parent=right_col)
-                dpg.add_spacer(height=2, parent=right_col)
-                dpg.add_text("Синхронизация с HP", color=self.palette["text_subtle"], parent=right_col)
-                self._config_checkbox("Skeleton базируется на HP", "ESP_HealthSyncSkeleton", default=True, parent=right_col)
-                self._config_checkbox("HP Bar базируется на HP", "ESP_HealthSyncBar", default=True, parent=right_col)
+                dpg.add_text("Элементы", color=self.palette["text_muted"], parent=right_col)
 
-                # Labels переехал в правую колонку (фикс v8.3): в левой
-                # колонке блок из 10 галочек делал группу 531px, слайдеры
-                # «Толщина линий» выталкивались за видимую область (747px)
-                # карточки и пропадали из виду. Раскладка 5/7: левая ~200px,
-                # правая ~318px - слайдеры остаются видимыми.
-                dpg.add_spacer(height=10, parent=right_col)
-                dpg.add_text("Labels", color=self.palette["text_muted"], parent=right_col)
-                self._config_checkbox("Имя", "EnableESPNameText", parent=right_col)
-                self._config_checkbox("Оружие", "EnableESPWeaponText", parent=right_col)
-                self._config_checkbox("Дистанция", "EnableESPDistanceText", parent=right_col)
-                self._config_checkbox("Вывод HP", "EnableESPHealthText", parent=right_col)
-                self._config_checkbox("HP Bar", "EnableESPHealthBarRendering", parent=right_col)
+                # Структура (v2.7): слева - тексты/иконки, справа ОТДЕЛЬНЫЙ столбец полос (HP/броня/патроны), а
+                # ПОД ними - синхронизация с HP.
+                with dpg.group(horizontal=True, horizontal_spacing=24,
+                               parent=right_col) as _esp_twocol:
+                    with dpg.group() as _esp_labels:
+                        dpg.add_text("Тексты и иконки",
+                                     color=self.palette["text_muted"])
+                        self._config_checkbox("Имя", "EnableESPNameText",
+                                              parent=_esp_labels)
+                        self._config_checkbox("Оружие", "EnableESPWeaponText",
+                                              parent=_esp_labels)
+                        self._config_checkbox("Дистанция", "EnableESPDistanceText",
+                                              parent=_esp_labels)
+                        self._config_checkbox("Вывод HP", "EnableESPHealthText",
+                                              parent=_esp_labels)
+                        self._config_checkbox("Вывод брони", "EnableESPArmorText",
+                                              parent=_esp_labels)
+                        self._config_checkbox("Вывод патронов", "EnableESPAmmoText",
+                                              parent=_esp_labels)
+                        self._config_checkbox("Иконка бомбы", "EnableESPBombCarrier",
+                                              parent=_esp_labels)
+                        self._config_checkbox("В прицеле", "EnableESPScoped",
+                                              parent=_esp_labels)
+                    with dpg.group() as _esp_bars_col:
+                        dpg.add_text("Полосы", color=self.palette["text_muted"])
+                        self._config_checkbox("Полоса HP",
+                                              "EnableESPHealthBarRendering",
+                                              parent=_esp_bars_col)
+                        self._config_checkbox("Полоса брони",
+                                              "EnableESPArmorBarRendering",
+                                              parent=_esp_bars_col)
+                        self._config_checkbox("Полоса патронов",
+                                              "EnableESPAmmoBarRendering",
+                                              parent=_esp_bars_col)
+                        dpg.add_spacer(height=8)
+                        dpg.add_text("Синхронизация",
+                                     color=self.palette["text_subtle"])
+                        self._config_checkbox("Скелет — цвет по HP",
+                                              "ESP_HealthSyncSkeleton",
+                                              default=True, parent=_esp_bars_col)
+                        self._config_checkbox("Полоса HP — цвет по HP",
+                                              "ESP_HealthSyncBar",
+                                              default=True, parent=_esp_bars_col)
+                        self._config_checkbox("Полоса брони — цвет по броне",
+                                              "ESP_ArmorSyncBar",
+                                              default=True, parent=_esp_bars_col)
+                        self._config_checkbox("Полоса патронов — цвет по патронам",
+                                              "ESP_AmmoSyncBar",
+                                              default=True, parent=_esp_bars_col)
 
-                # Слайдеры толщины вынесены из правой колонки в отдельный блок
-                # на всю ширину карточки (дизайн v8.1): в правой колонке им
-                # не хватало ширины - слайдер «Экстраполяция ESP (мс)» с
-                # лейблом занимает 300+162px, а контент колонки стал уже
-                # из-за панели категорий слева.
+                # Слайдеры толщины вынесены из правой колонки в отдельный блок на всю ширину карточки (дизайн
+                # v8.1): в правой колонке им не хватало ширины - слайдер «Экстраполяция ESP (мс)» с…
 
-            dpg.add_spacer(height=6, parent=card)
+            # Пункт 2 (13.12): блок «Толщина линий» раньше отделялся spacer(6)+separator+spacer(6) - 16px
+            # пустоты ради одной линии.
+            dpg.add_spacer(height=4, parent=card)
             dpg.add_separator(parent=card)
-            dpg.add_spacer(height=6, parent=card)
+            dpg.add_spacer(height=4, parent=card)
             dpg.add_text("Толщина линий", color=self.palette["text_muted"], parent=card)
 
-            s1 = self._config_slider_float("Размер Skeleton", "ESP_SkeletonThicknessScale", 1.0, 0.6, 2.0, parent=card)
-            s2 = self._config_slider_float("Размер Box", "ESP_BoxThicknessScale", 1.0, 0.6, 2.0, parent=card)
-            s3 = self._config_slider_float("Толщина HP Bar", "ESP_HealthBarThicknessScale", 1.0, 0.6, 1.6, parent=card)
+            s1 = self._config_slider_float("Размер скелета", "ESP_SkeletonThicknessScale", 1.0, 0.6, 2.0, parent=card)
+            s2 = self._config_slider_float("Размер рамки", "ESP_BoxThicknessScale", 1.0, 0.6, 2.0, parent=card)
+            s3 = self._config_slider_float("Толщина полосы HP", "ESP_HealthBarThicknessScale", 1.0, 0.6, 1.6, parent=card)
             s4 = self._config_slider_float("Толщина трейсеров", "ESP_TracerThickness", 1.5, 0.5, 4.0, parent=card, format="%.1f")
             s5 = self._config_slider_int("Экстраполяция ESP (мс)", "ESP_ExtrapolateMs", 0, 0, 30, parent=card)
             # Бары слайдеров фиксированной ширины: лейбл справа не входит в
@@ -1450,8 +1929,21 @@ class NERON_GUI:
                     pass
             dpg.add_spacer(height=8, parent=card)
 
+    # --- Редактор положения ESP ---
+    # Окно редактора - отдельный процесс (GUI/esp_layout_editor.py): DPG 2.3.1 держит один viewport на
+    # процесс, а GUI-процесс ещё и daemon (своих детей иметь не может).
+
+    def _open_esp_layout_editor(self, sender=None, app_data=None,
+                                user_data=None):
+        if self.flags is None:
+            return
+        try:
+            self.flags["esp_editor_req"] = time.time()
+        except Exception as e:
+            logutil.debug(f"[gui] esp editor req: {e}")
+
     def _build_tab_triggerbot(self):
-        with dpg.tab(label="Triggerbot") as tab:
+        with self._tab_page("Triggerbot") as tab:
             self._bind_tab(tab, "Triggerbot")
             card = self._tab_card("Triggerbot", "Автоматический выстрел при наведении на врага.")
             # Список режимов - единый источник в toggle_registry.TOGGLE_CYCLE
@@ -1467,14 +1959,8 @@ class NERON_GUI:
             dpg.add_spacer(height=6, parent=card)
             dpg.add_separator(parent=card)
             dpg.add_spacer(height=6, parent=card)
-            # Тиммейт-проверки триггера (2026-10-19) - ДВЕ независимые
-            # галочки, не зависят от режима:
-            #   "Не стрелять по тиммейтам"  - отсев цели/кандидатов по
-            #     команде (EnableTriggerbotTeamCheck);
-            #   "Не стрелять, если в прицеле тиммейт" - сверка m_iIDEntIndex,
-            #     когда цель выбрана скан-по-углам (EnableTriggerbotCrosshairTeamCheck).
-            # Вторая имеет смысл только при первой: при выключении первой
-            # она гаснет и сбрасывается (_update_trigger_team_panels).
+            # Тиммейт-проверки триггера (2026-10-19) - ДВЕ независимые галочки, не зависят от режима: "Не
+            # стрелять по тиммейтам" - отсев цели/кандидатов по команде (EnableTriggerbotTeamCheck)…
             cb_team = self._config_checkbox(
                 "Не стрелять по тиммейтам", "EnableTriggerbotTeamCheck",
                 default=True, parent=card)
@@ -1498,13 +1984,12 @@ class NERON_GUI:
             self._register_hover(cb_vis, "EnableTriggerbotVisibilityCheck",
                                  "Не стрелять в врагов за дымом (серверная маска + локальный расчёт купола)", bindable=False)
             self._config_slider_float("Проверка скорости (стрельба при скорости ниже)", "TriggerbotSpeedThreshold", 5.0, 0.0, 200.0, parent=card, format="%.1f")
-            # Задержка между выстрелами (мин. интервал), мс. 2026-10-19:
-            # числовое поле ввода вместо ползунка (юзер: «ползунком неудобно,
-            # вводом проще»); ключ и диапазон 0..5000 те же.
+            # Задержка между выстрелами (мин. интервал), мс. 2026-10-19: числовое поле ввода вместо ползунка
+            # (юзер: «ползунком неудобно, вводом проще»); ключ и диапазон 0..5000 те же.
             self._config_input_float("Задержка между выстрелами, мс", "TriggerbotShotDelayMs",
                                      400.0, 0.0, 5000.0, parent=card, format="%.0f")
 
-            # ---- Задержка срабатывания ----
+            # --- Задержка срабатывания ---
             dpg.add_spacer(height=6, parent=card)
             dpg.add_separator(parent=card)
             dpg.add_spacer(height=6, parent=card)
@@ -1545,9 +2030,8 @@ class NERON_GUI:
                     no_saved_settings=True,
                     parent=panel_table,
                 )
-                # Колонки: 4 поля + кнопка "-". Ширины подобраны так, чтобы
-                # заголовки и значения НЕ обрезались (значения вводятся в
-                # поля без кнопок шага, см. _add_delay_row: step=0).
+                # Колонки: 4 поля + кнопка "-". Ширины подобраны так, чтобы заголовки и значения НЕ обрезались
+                # (значения вводятся в поля без кнопок шага, см. _add_delay_row: step=0).
                 dpg.add_table_column(label="Расст. от", init_width_or_weight=100,
                                      width_fixed=True, parent=self._delay_table_id)
                 dpg.add_table_column(label="Расст. до", init_width_or_weight=100,
@@ -1581,7 +2065,7 @@ class NERON_GUI:
                                callback=self._on_delay_row_add)
             self._update_trigger_delay_panels()
 
-    # ---------- Triggerbot: таблица задержек по расстоянию ----------
+    # --- Triggerbot: таблица задержек по расстоянию ---
 
     @staticmethod
     def _delay_rows_from_config_values(raw):
@@ -1621,10 +2105,8 @@ class NERON_GUI:
         if self._delay_table_id is None:
             return None
         rec = {"row": None, "cells": []}
-        # step=0.0 -> DPG НЕ рисует кнопки "-"/"+" внутри поля (при шаге != 0
-        # они съедали ширину и обрезали число, путая с кнопкой удаления строки).
-        # Ширина поля = колонка минус отступы ячейки (CellPadding 6x2), см.
-        # блок колонок в _build_tab_triggerbot.
+        # step=0.0 -> DPG НЕ рисует кнопки "-"/"+" внутри поля (при шаге != 0 они съедали ширину и
+        # обрезали число, путая с кнопкой удаления строки).
         cells_spec = (
             (0, DELAY_DIST_MAX, 88.0),   # дистанция от
             (0, DELAY_DIST_MAX, 88.0),   # дистанция до
@@ -1752,18 +2234,16 @@ class NERON_GUI:
             pass
 
     def _build_tab_recoil(self):
-        with dpg.tab(label="Контроль отдачи") as tab:
+        with self._tab_page("Контроль отдачи") as tab:
             self._bind_tab(tab, "Контроль отдачи")
             card = self._tab_card("Контроль отдачи", "Контроль отдачи оружия.")
             self._config_checkbox("Включение контроля отдачи", "EnableRecoilControl", parent=card)
             self._config_slider_float("Плавность контроля отдачи", "RecoilControlSmoothing", 1.5, 1.0, 3.0, parent=card, format="%.2f")
             self._config_slider_float("Чувствительность мыши (запасная)", "RecoilSensitivity", 1.0, 0.1, 100.0, parent=card, format="%.2f")
 
-    # ==================== Вкладка "Прицел" ====================
-    # Кастомный прицел (features/customcrosshair.py) + перенос точки
-    # ноускопа из "Прочее". Колбек _xc_change: запись конфига + живое
-    # превью. Регистрации в _widget_reg совместимы с _sync_all_widgets
-    # (bool/int/float/"color"/"combo"), профили подхватывают значения.
+    # --- Вкладка "Прицел" ---
+    # Кастомный прицел (features/customcrosshair.py) + перенос точки ноускопа из "Прочее". Колбек
+    # _xc_change: запись конфига + живое превью.
 
     def _xc_change(self, sender, app_data, user_data):
         key, vtype = user_data
@@ -1854,10 +2334,12 @@ class NERON_GUI:
             logutil.debug(f"[gui] dot preview: {e}")
 
     def _build_tab_crosshair(self):
-        with dpg.tab(label="Кастомный прицел") as tab:
+        with self._tab_page("Кастомный прицел") as tab:
             self._bind_tab(tab, "Кастомный прицел")
             card = self._tab_card("Кастомный прицел", "Свой прицел поверх стандартного.")
-            sw = int(self.content_w * 0.74)   # слайдеры почти во всю ширину контента
+            # Ширина ползунков на этой вкладке: обычный control_width (как в остальных вкладках), а не
+            # 0.74*content_w.
+            sw = self.control_width
 
             # --- Кастомный прицел (мастер) ---
             cb = dpg.add_checkbox(
@@ -1866,6 +2348,7 @@ class NERON_GUI:
                 callback=self._xc_change,
                 user_data=("EnableCustomCrosshair", bool),
                 parent=card)
+            dpg.bind_item_theme(cb, self.cb_theme)
             self._widget_reg[cb] = ("EnableCustomCrosshair", bool, False, None)
             self._register_hover(cb, "EnableCustomCrosshair",
                                  "Кастомный прицел", bindable=False)
@@ -1888,13 +2371,15 @@ class NERON_GUI:
                     default_value=float(self._config_get("NoScopeDot_radius", 5.0)),
                     min_value=1.0, max_value=12.0, format="%.1f",
                     callback=self._xc_change,
-                    user_data=("NoScopeDot_radius", float))
+                    user_data=("NoScopeDot_radius", float),
+                    width=sw)
                 s_do = dpg.add_slider_int(
                     label="Непрозрачность точки (%)",
                     default_value=int(self._config_get("NoScopeDot_opacity", 80)),
                     min_value=10, max_value=100, format="%d%%",
                     callback=self._xc_change,
-                    user_data=("NoScopeDot_opacity", int))
+                    user_data=("NoScopeDot_opacity", int),
+                    width=sw)
             self._xc_noscope_panel = ns_panel
             self._widget_reg[s_dr] = ("NoScopeDot_radius", float, 5.0, (1.0, 12.0))
             self._widget_reg[s_do] = ("NoScopeDot_opacity", int, 80, (10, 100))
@@ -1963,9 +2448,20 @@ class NERON_GUI:
                 callback=self._xc_change,
                 user_data=("Crosshair_Outline", bool),
                 parent=card)
+            dpg.bind_item_theme(cb_out, self.cb_theme)
             self._widget_reg[cb_out] = ("Crosshair_Outline", bool, True, None)
+            # Ползунки формы прицела регистрируем в общем реестре: раньше их тут не было, и загрузка профиля
+            # не обновляла значения (слайдеры оставались от прошлого профиля до перезапуска GUI).
+            self._widget_reg[s_op] = ("Crosshair_Opacity", int, 100, (10, 100))
+            self._widget_reg[s_th] = ("Crosshair_Thickness", float, 2.0,
+                                      (1.0, 10.0))
+            self._widget_reg[s_ln] = ("Crosshair_Length", float, 8.0,
+                                      (1.0, 30.0))
+            self._widget_reg[s_gp] = ("Crosshair_Gap", float, 4.0, (0.0, 20.0))
             self._register_hover(cb_out, "Crosshair_Outline", "Обводка", bindable=False)
-            for s in (s_op, s_th, s_ln, s_gp, s_dr, s_do):
+            # Точка ноускопа уже остальных (см. _ns_w) - её ползунки в
+            # общий resize не включаем, иначе ширина снова станет общей.
+            for s in (s_op, s_th, s_ln, s_gp):
                 try:
                     dpg.configure_item(s, width=sw)
                 except Exception:
@@ -1984,8 +2480,83 @@ class NERON_GUI:
                 self._dot_preview_dl = dpg.add_drawlist(width=150, height=130)
             self._redraw_crosshair_preview()
 
+    def _build_tab_grenade(self):
+        with self._tab_page("Помощник гранат") as tab:
+            self._bind_tab(tab, "Помощник гранат")
+            card = self._tab_card(
+                "Помощник гранат",
+                "Траектория с отскоками и детонацией по типу гранаты: "
+                "предпросмотр броска, свои и чужие гранаты.")
+            self._config_checkbox("Включение помощника гранат",
+                                  "EnableGrenadeHelper", parent=card)
+
+            dpg.add_text("Что показывать", color=self.palette["text_muted"], parent=card)
+            self._config_checkbox("Будущий бросок (граната в руках)",
+                                  "GrenadeHelperShowPreview", True, parent=card)
+            self._config_checkbox("Свои брошенные гранаты",
+                                  "GrenadeHelperShowOwn", True, parent=card)
+            self._config_checkbox("Чужие гранаты на сервере",
+                                  "GrenadeHelperShowOthers", True, parent=card)
+            self._config_checkbox("Метки отскоков",
+                                  "GrenadeHelperShowBounces", True, parent=card)
+            self._config_checkbox("Показывать конечную точку (приземление/детонация)",
+                                  "GrenadeHelperShowLanding", True, parent=card)
+
+            dpg.add_spacer(height=6, parent=card)
+            dpg.add_separator(parent=card)
+            dpg.add_spacer(height=6, parent=card)
+
+            self._config_slider_float("Толщина линии", "GrenadeHelperThickness",
+                                      2.0, 1.0, 5.0, parent=card, format="%.1f")
+
+            dpg.add_spacer(height=8, parent=card)
+            dpg.add_text("Цвета", color=self.palette["text_muted"], parent=card)
+            dpg.add_spacer(height=4, parent=card)
+
+            def _gh_picker(label, key, default, parent):
+                pk = dpg.add_color_picker(
+                    label=label,
+                    default_value=self.hex_to_rgb(
+                        self._config_get(key, default) or default),
+                    no_alpha=True,
+                    no_inputs=True,
+                    no_side_preview=True,
+                    no_small_preview=True,
+                    width=110,
+                    height=110,
+                    user_data=(key, "color"),
+                    callback=self._on_widget_change,
+                    parent=parent,
+                )
+                self._widget_reg[pk] = (key, "color", default, None)
+
+            with dpg.group(horizontal=True, horizontal_spacing=18, parent=card):
+                with dpg.group() as _gh_col_own:
+                    _gh_picker("Свои гранаты (траектория)",
+                               "GrenadeHelper_color", "#9D5CFF", _gh_col_own)
+                    _gh_picker("Метки своих гранат (отскоки)",
+                               "GrenadeHelperMarkerColor", "#FFD166", _gh_col_own)
+                    _gh_picker("Своя граната (иконка в точке падения)",
+                               "GrenadeHelperGrenadeColor", "#FFD166", _gh_col_own)
+                    dpg.add_spacer(width=194, height=0, parent=_gh_col_own)
+                with dpg.group() as _gh_col_other:
+                    _gh_picker("Чужие гранаты (траектория)",
+                               "GrenadeHelperOtherColor", "#FF5C5C", _gh_col_other)
+                    _gh_picker("Метки чужих гранат (отскоки)",
+                               "GrenadeHelperOtherMarkerColor", "#FF9C9C", _gh_col_other)
+                    _gh_picker("Чужая граната (иконка в точке падения)",
+                               "GrenadeHelperOtherGrenadeColor", "#FF9C9C", _gh_col_other)
+
+            dpg.add_spacer(height=6, parent=card)
+            dpg.add_separator(parent=card)
+            dpg.add_spacer(height=6, parent=card)
+            dpg.add_text("Геометрия карты для траектории и отскоков",
+                         color=self.palette["text_muted"], parent=card)
+            self._grenade_cache_text = dpg.add_text(
+                "проверяется...", color=self.palette["text_subtle"], parent=card)
+
     def _build_tab_colors(self):
-        with dpg.tab(label="Цвета") as tab:
+        with self._tab_page("Цвета") as tab:
             self._bind_tab(tab, "Цвета")
             card = self._tab_card("Настройки цвета", "Цвета функций и окраска по командам.")
             enemy_color = self._config_get("Enemy_color", "#FF6A5A") or "#FF6A5A"
@@ -1997,30 +2568,35 @@ class NERON_GUI:
             dpg.add_spacer(height=4, parent=card)
 
             with dpg.group(horizontal=True, horizontal_spacing=18, parent=card):
-                enemy_pk = dpg.add_color_picker(
-                    label="Противники",
-                    default_value=self.hex_to_rgb(enemy_color),
-                    no_alpha=True,
-                    no_inputs=True,
-                    no_side_preview=True,
-                    no_small_preview=True,
-                    width=110,
-                    height=110,
-                    user_data=("Enemy_color", "color"),
-                    callback=self._on_widget_change,
-                )
-                teammate_pk = dpg.add_color_picker(
-                    label="Тиммейты",
-                    default_value=self.hex_to_rgb(teammate_color),
-                    no_alpha=True,
-                    no_inputs=True,
-                    no_side_preview=True,
-                    no_small_preview=True,
-                    width=110,
-                    height=110,
-                    user_data=("Teammate_color", "color"),
-                    callback=self._on_widget_change,
-                )
+                with dpg.group() as _team_col1:
+                    enemy_pk = dpg.add_color_picker(
+                        label="Противники",
+                        default_value=self.hex_to_rgb(enemy_color),
+                        no_alpha=True,
+                        no_inputs=True,
+                        no_side_preview=True,
+                        no_small_preview=True,
+                        width=110,
+                        height=110,
+                        user_data=("Enemy_color", "color"),
+                        callback=self._on_widget_change,
+                    )
+                    # Общая ширина колонки: правый пикер ряда стоит на той же
+                    # вертикали, что и в остальных рядах вкладки (сетка).
+                    dpg.add_spacer(width=194, height=0, parent=_team_col1)
+                with dpg.group() as _team_col2:
+                    teammate_pk = dpg.add_color_picker(
+                        label="Тиммейты",
+                        default_value=self.hex_to_rgb(teammate_color),
+                        no_alpha=True,
+                        no_inputs=True,
+                        no_side_preview=True,
+                        no_small_preview=True,
+                        width=110,
+                        height=110,
+                        user_data=("Teammate_color", "color"),
+                        callback=self._on_widget_change,
+                    )
                 self._widget_reg[enemy_pk] = ("Enemy_color", "color", "#FF6A5A", None)
                 self._widget_reg[teammate_pk] = ("Teammate_color", "color", "#4DA2FF", None)
 
@@ -2031,21 +2607,19 @@ class NERON_GUI:
             dpg.add_text("Элементы", color=self.palette["text_muted"], parent=card)
             dpg.add_spacer(height=4, parent=card)
 
-            # Два ряда по 2 пикера (фикс v8.3): 4 колонки в один ряд на
-            # 706px не влезали - лейбл «Скоп (крест+круг)» уезжал за правую
-            # кромку окна. HP Bar и Скоп перенесены во второй ряд.
+            # Два ряда по 2 пикера (фикс v8.3): 4 колонки в один ряд на 706px не влезали - лейбл «Скоп
+            # (крест+круг)» уезжал за правую кромку окна. HP Bar и Скоп перенесены во второй ряд.
             with dpg.group(horizontal=True, horizontal_spacing=18, parent=card) as elem_row:
                 self._config_color_element("Box", "EnableBoxCustomColor", "Box_color", elem_row)
                 self._config_color_element("Трейсеры", "EnableTracerCustomColor", "Tracer_color", elem_row)
             with dpg.group(horizontal=True, horizontal_spacing=18, parent=card) as elem_row2:
-                # Общий цвет креста и круга-границы скопа (ТЗ 2026-10-08);
-                # галочка выкл -> чёрный, как раньше хардкод.
+                # Общий цвет креста и круга-границы скопа (ТЗ 2026-10-08); галочка выкл -> чёрный, как раньше
+                # хардкод.
                 self._config_color_element("HP Bar", "EnableHPBarCustomColor", "HPBar_color", elem_row2)
-                self._config_color_element("Скоп (крест+круг)", "EnableNoScopeCustomColor", "NoScope_color", elem_row2)
+                self._config_color_element("Скоп", "EnableNoScopeCustomColor", "NoScope_color", elem_row2)
             with dpg.group(horizontal=True, horizontal_spacing=18, parent=card) as elem_row3:
-                # Кости, закрытые геометрией (частичный окрас скелета при
-                # включённой проверке видимости). Без галочки "Свой цвет":
-                # это не переопределение командной окраски, а отдельный цвет.
+                # Кости, закрытые геометрией (частичный окрас скелета при включённой проверке видимости). Без
+                # галочки "Свой цвет": это не переопределение командной окраски, а отдельный цвет.
                 invis_pk = dpg.add_color_picker(
                     label="Невидимые кости",
                     default_value=self.hex_to_rgb(
@@ -2067,20 +2641,22 @@ class NERON_GUI:
 
             dpg.add_text("Misc Colors", color=self.palette["text_muted"], parent=card)
             with dpg.group(horizontal=True, horizontal_spacing=18, parent=card):
-                fov_pk = dpg.add_color_picker(
-                    label="Круг аим FOV (цвет зоны аима)",
-                    default_value=self.hex_to_rgb(fov_color),
-                    no_alpha=True,
-                    no_inputs=True,
-                    no_side_preview=True,
-                    no_small_preview=True,
-                    width=100,
-                    height=100,
-                    user_data=("FOV_color", "color"),
-                    callback=self._on_widget_change,
-                )
+                with dpg.group() as _misc_col1:
+                    fov_pk = dpg.add_color_picker(
+                        label="Круг аим FOV",
+                        default_value=self.hex_to_rgb(fov_color),
+                        no_alpha=True,
+                        no_inputs=True,
+                        no_side_preview=True,
+                        no_small_preview=True,
+                        width=100,
+                        height=100,
+                        user_data=("FOV_color", "color"),
+                        callback=self._on_widget_change,
+                    )
+                    dpg.add_spacer(width=194, height=0, parent=_misc_col1)
                 noscopedot_pk = dpg.add_color_picker(
-                    label="Точка (ноускоп)",
+                    label="Точка",
                     default_value=self.hex_to_rgb(noscopedot_color),
                     no_alpha=True,
                     no_inputs=True,
@@ -2110,10 +2686,8 @@ class NERON_GUI:
                 no_small_preview=True,
                 width=size,
                 height=size,
-                # Фикс 2026-10-08: у пикера не было callback -> цвет элемента
-                # (Box/Tracer/HPBar/Скоп) никогда не сохранялся, в конфиг
-                # шёл только дефолт. Как у FOV/Точка: пишем через
-                # _on_widget_change -> _config_set(color_key, hex).
+                # Фикс 2026-10-08: у пикера не было callback -> цвет элемента (Box/Tracer/HPBar/Скоп) никогда не
+                # сохранялся, в конфиг шёл только дефолт.
                 user_data=(color_key, "color"),
                 callback=self._on_widget_change,
             )
@@ -2122,6 +2696,10 @@ class NERON_GUI:
                 default_value=bool(self._config_get(cb_key, False)),
                 callback=self._on_custom_color_toggle,
             )
+            dpg.bind_item_theme(cb, self.cb_theme)
+            # Фиксированная ширина колонки -> второй пикер каждого ряда
+            # начинается с одной вертикали (x=224), а не «лестницей».
+            dpg.add_spacer(width=194, height=0)
         try:
             dpg.configure_item(cb, user_data=(cb_key, pk))
             dpg.configure_item(pk, enabled=bool(self._config_get(cb_key, False)))
@@ -2185,6 +2763,8 @@ class NERON_GUI:
             elif key == "TriggerbotDelayMode":
                 # Видимость блоков задержки (ползунок / мин-макс / таблица)
                 self._update_trigger_delay_panels()
+            elif key == "EnableNoScopeOverlay":
+                self._update_wide_zoom_panel()
             elif key == "NoScopeCrosshairMode":
                 mode = str(value or "Выкл")
                 self._config_set("EnableNoScopeDot", mode == "Точка")
@@ -2207,6 +2787,18 @@ class NERON_GUI:
         except Exception:
             pass
 
+    def _update_wide_zoom_panel(self):
+        """Видимость галочки «широкий FOV на 1-м зуме»: только при включённом
+        удалении чёрноты скопа - без него фича не работает."""
+        grp = getattr(self, "_wide_zoom_panel", None)
+        if grp is None:
+            return
+        try:
+            dpg.configure_item(
+                grp, show=bool(self._config_get("EnableNoScopeOverlay", False)))
+        except Exception:
+            pass
+
     def _update_glow_panel(self):
         """Видимость блока пользовательских цветов обводки: только в режиме
         "Custom" (в остальных режимах цвет задаёт игра) - та же логика, что у
@@ -2220,6 +2812,33 @@ class NERON_GUI:
         except Exception:
             pass
 
+    def _row_spacer(self, parent):
+        """4px зазор между двумя «рамками» подряд (14.12).
+
+        В root-теме `ItemSpacing` = 0, и рамка чекбокса/ползунка (FrameBg
+        высотой ~24) вплотную стыкуется с соседней - визуально они
+        сливались в одну полосу. Спейсер ставится только когда
+        предыдущий ребёнок того же контейнера - чекбокс или ползунок:
+        ряды из текста/подписей не разрежаем."""
+        try:
+            if parent is None:
+                return
+            # В горизонтальном ряду спейсер получает ШИРИНУ spacing'а группы и раздвигает колонки (ползунки
+            # голосований уезжали за кромку карточки). Там зазор и так даёт horizontal_spacing.
+            try:
+                if dpg.get_item_configuration(parent).get("horizontal"):
+                    return
+            except Exception:
+                pass
+            ch = dpg.get_item_children(parent, 1) or []
+            if not ch:
+                return
+            t = dpg.get_item_type(ch[-1]).rsplit("::", 1)[-1]
+            if t in ("mvCheckbox", "mvSliderInt", "mvSliderFloat"):
+                dpg.add_spacer(height=4, parent=parent)
+        except Exception:
+            pass
+
     def _config_checkbox(self, label, key, default=False, parent=None):
         kwargs = {
             "label": label,
@@ -2229,7 +2848,12 @@ class NERON_GUI:
         }
         if parent is not None:
             kwargs["parent"] = parent
+        self._row_spacer(parent)
         cb = dpg.add_checkbox(**kwargs)
+        try:
+            dpg.bind_item_theme(cb, self.cb_theme)
+        except Exception:
+            pass
         self._widget_reg[cb] = (key, bool, default, None)
         # Тоггл-фича из реестра: hover-попап бинда + sync галочки с движком
         if key in self._toggle_labels:
@@ -2256,10 +2880,17 @@ class NERON_GUI:
             pass
         return cb
 
-    def _config_slider_int(self, label, key, default, min_value, max_value, parent=None, format=None):
+    def _config_slider_int(self, label, key, default, min_value, max_value, parent=None,
+                           format=None, width=None):
         current = self._config_get(key, default)
-        if current is None:
-            current = default
+        try:
+            current = int(current)
+        except (TypeError, ValueError):
+            current = int(default)
+        try:
+            current = max(int(min_value), min(int(max_value), current))
+        except (TypeError, ValueError):
+            pass
         kwargs = {
             "label": label,
             "default_value": int(current),
@@ -2267,20 +2898,33 @@ class NERON_GUI:
             "max_value": max_value,
             "user_data": (key, int),
             "callback": self._on_widget_change,
-            "width": self.control_width,
+            "width": self.control_width if width is None else width,
         }
         if format:
             kwargs["format"] = format
         if parent is not None:
             kwargs["parent"] = parent
+        self._row_spacer(parent)
         sl = dpg.add_slider_int(**kwargs)
+        try:
+            dpg.bind_item_theme(sl, self.row_theme)
+        except Exception:
+            pass
         self._widget_reg[sl] = (key, int, default, (min_value, max_value))
         return sl
 
     def _config_slider_float(self, label, key, default, min_value, max_value, parent=None, format="%.2f"):
         current = self._config_get(key, default)
-        if current is None:
-            current = default
+        try:
+            current = float(current)
+        except (TypeError, ValueError):
+            current = float(default)
+        if current != current:      # NaN из битого профиля
+            current = float(default)
+        try:
+            current = max(float(min_value), min(float(max_value), current))
+        except (TypeError, ValueError):
+            pass
         kwargs = {
             "label": label,
             "default_value": float(current),
@@ -2293,7 +2937,12 @@ class NERON_GUI:
         }
         if parent is not None:
             kwargs["parent"] = parent
+        self._row_spacer(parent)
         sl = dpg.add_slider_float(**kwargs)
+        try:
+            dpg.bind_item_theme(sl, self.row_theme)
+        except Exception:
+            pass
         self._widget_reg[sl] = (key, float, default, (min_value, max_value))
         return sl
 
@@ -2384,7 +3033,7 @@ class NERON_GUI:
         # Тоггл-фича из реестра: hover-попап бинда (мультипозиционные
         # тумблеры хоткей перебирает по кругу)
         if key in self._toggle_labels:
-            self._register_hover(cmb, key)
+            self._register_hover(cmb, key, label=label)
         return cmb
 
     def _config_combo_map(self, label, key, pairs, default, parent=None):
@@ -2411,7 +3060,7 @@ class NERON_GUI:
         cmb = dpg.add_combo(**kwargs)
         self._widget_reg[cmb] = (key, "combo_map", default, (labels, values))
         if key in self._toggle_labels:
-            self._register_hover(cmb, key)
+            self._register_hover(cmb, key, label=label)
         return cmb
 
     def _config_hotkey(self, heading, key, parent=None):
@@ -2466,11 +3115,8 @@ class NERON_GUI:
             self._hover_show_at = 0.0
             self._hover_target_rect = None
             self._hover_clicked_close = True
-        # Страховка диапазона: слайдер физически не выпускает значение за
-        # min/max, а числовое поле (add_input_float) клампит только при вводе
-        # с клавиатуры — программный set_value кламп не применяет (проверено
-        # пробой 2026-10-19). Поэтому клампим по диапазону из _widget_reg и
-        # возвращаем клампнутое значение в сам виджет, чтобы UI не врал.
+        # Страховка диапазона: слайдер физически не выпускает значение за min/max, а числовое поле
+        # (add_input_float) клампит только при вводе с клавиатуры — программный set_value кламп не…
         if isinstance(value, (int, float)) and not isinstance(value, bool):
             reg = self._widget_reg.get(sender)
             if (reg is not None and reg[1] in (int, float)
@@ -2494,75 +3140,126 @@ class NERON_GUI:
         self._apply_derived_modes(key, value)
 
     def _build_tab_misc(self):
-        with dpg.tab(label="Прочее") as tab:
+        with self._tab_page("Прочее") as tab:
             self._bind_tab(tab, "Прочее")
             card = self._tab_card("Прочее", "Прочие различные настройки.")
             self._config_checkbox("Удаление чёрноты скопа", "EnableNoScopeOverlay", parent=card)
-            # Общая толщина линий креста и круга-границы скопа (ТЗ 2026-10-08):
-            # ползунок стоит прямо под галочкой снятия скопа.
+            # Общая толщина линий креста и круга-границы скопа (ТЗ 2026-10-08): ползунок стоит прямо под
+            # галочкой снятия скопа.
             self._config_slider_float("Толщина линий скопа (крест и круг)", "NoScopeThickness",
                                       1.0, 1.0, 5.0, parent=card, format="%.1f")
+            # Микрофича (16.12): 1-й зум снайперки с широким FOV (кастом фовченджера или дефолт) без
+            # круга-границы.
+            with dpg.group(parent=card) as wz_panel:
+                wz_cb = self._config_checkbox(
+                    "Обычный FOV при скопе",
+                    "NoScopeWideFirstZoom", parent=wz_panel)
+            self._wide_zoom_panel = wz_panel
+            self._register_hover(wz_cb, "NoScopeWideFirstZoom",
+                                 label="Обычный FOV при скопе", bindable=False)
+            self._update_wide_zoom_panel()
             self._config_checkbox("Включение Антифлеша", "EnableAntiFlashbang", parent=card)
             self._config_checkbox("Удаление смоков", "EnableNoSmoke", parent=card)
             self._config_checkbox("Включение автопринятия матча", "EnableAutoAccept", parent=card)
+            # Режим предпоказа: при активном окне настроек оверлей рисует панели на плейсхолдерах, чтобы
+            # позиции/размеры видно было без запуска игры (см. features/esp/core.py::render_preview).
+            prev_cb = self._config_checkbox("Режим предпоказа оверлея",
+                                            "EnableOverlayPreview",
+                                            default=True, parent=card)
+            self._register_hover(prev_cb, "EnableOverlayPreview",
+                                 "Режим предпоказа оверлея", bindable=False)
+            af_cb = self._config_checkbox("Автофокус CS на старте раунда",
+                                          "EnableAutoFocusCS", default=False,
+                                          parent=card)
+            self._register_hover(af_cb, "EnableAutoFocusCS",
+                                 "Автофокус CS на старте раунда", bindable=False)
             self._config_checkbox("FOV Changer", "EnableFovChanger", parent=card)
-            self._config_slider_int("Угол обзора (90-170)", "FovChangeSize", 90, 90, 170, parent=card)
+            self._config_slider_int("Угол обзора", "FovChangeSize", 90, 90, 170, parent=card)
             # Верхний предел fps оверлея: 0 = авто (частота монитора + 1).
             # Ограничение не даёт оверлею отнимать кадры у игры.
-            self._config_input_int("Макс. FPS оверлея (0 = авто)", "ESP_MaxFps",
-                                   0, 0, 480, parent=card)
-            dpg.add_text(
-                "0 = авто по частоте монитора. Ниже - меньше нагрузка на GPU, "
-                "но менее плавно.",
-                color=self.palette["text_subtle"], parent=card, wrap=520,
-            )
+            fps_inp = self._config_input_int("Макс. FPS оверлея", "ESP_MaxFps",
+                                             0, 0, 480, parent=card)
+            self._register_hover(fps_inp, "ESP_MaxFps", "Макс. FPS оверлея",
+                                 bindable=False)
             dpg.add_spacer(height=8, parent=card)
             dpg.add_separator(parent=card)
             dpg.add_spacer(height=6, parent=card)
-            # Хоткеи чита. Окно настроек скрыто из панели задач, поэтому
-            # открыть его можно только хоткеем; закрыть чита - тоже хоткеем
-            # (аккуратный выход: FOV/вспышка/glow возвращаются в игру,
-            # конфиг сохраняется, процессы гасятся).
+            # Хоткеи чита.
             dpg.add_text("Хоткеи чита", color=self.palette["text_muted"], parent=card)
             dpg.add_spacer(height=4, parent=card)
             self._config_hotkey("Открыть/скрыть окно чита", "Hotkey_OpenMenu", parent=card)
             dpg.add_spacer(height=6, parent=card)
             self._config_hotkey("Закрыть чита", "Hotkey_CloseCheat", parent=card)
-            dpg.add_spacer(height=6, parent=card)
-            dpg.add_text(
-                "Окно открывается только хоткеем.",
-                color=self.palette["text_subtle"], parent=card, wrap=520,
-            )
-            # Явная кнопка выхода: тот же корректный путь, что у хоткея
-            # Hotkey_CloseCheat (флаг exit_request_ts читает main.py).
-            dpg.add_spacer(height=10, parent=card)
-            dpg.add_separator(parent=card)
-            dpg.add_spacer(height=8, parent=card)
-            dpg.add_button(
-                label="Выход (закрыть чит)",
-                width=220,
-                parent=card,
-                callback=self._on_exit_clicked,
-            )
 
     def _build_tab_overlay(self):
         """Вкладка «Оверлей» (категория «Прочее»): таймер бомбы, список
-        наблюдателей и радар."""
-        with dpg.tab(label="Оверлей") as tab:
+        наблюдателей, панель голосований и радар."""
+        with self._tab_page("Оверлей") as tab:
             self._bind_tab(tab, "Оверлей")
             card = self._tab_card("Оверлей", "Таймер бомбы, наблюдатели, радар.")
-            self._config_checkbox("Включение таймера бомбы", "EnableESPBombTimer", parent=card)
-            self._config_slider_int("Позиция таймера X, %", "BombTimerPosX", 2, 0, 100, parent=card)
-            self._config_slider_int("Позиция таймера Y, %", "BombTimerPosY", 33, 0, 100, parent=card)
-            dpg.add_spacer(height=8, parent=card)
+            # Единая сетка: ВСЕ ползунки вкладки - штатной ширины (250), как в остальных вкладках.
+            dpg.add_text("Прозрачность окон",
+                         color=self.palette["text_muted"], parent=card)
+            bg_op = self._config_slider_int(
+                "Прозрачность фона, %", "OverlayBgOpacity",
+                92, 0, 100, parent=card)
+            tx_op = self._config_slider_int(
+                "Прозрачность текста, %", "OverlayTextOpacity",
+                100, 0, 100, parent=card)
+            dpg.add_spacer(height=4, parent=card)
+            dpg.add_text("Голосования", color=self.palette["text_subtle"],
+                         parent=card)
+            # Галочка отдельной строкой (сбоку от ползунков она читалась плохо), сами ползунки - в двух
+            # колонках той же сетки, что бомба/наблюдатели и радар: x=175 и x=547.
+            with dpg.group(horizontal=True, horizontal_spacing=24, parent=card) as _vote_cb_row:
+                self._config_checkbox("Панель голосований", "EnableVotePanel",
+                                      parent=_vote_cb_row)
+                self._config_checkbox("Всегда", "VoteAlways",
+                                      parent=_vote_cb_row, default=False)
+            with dpg.group(horizontal=True, horizontal_spacing=32, parent=card) as _vote_row:
+                self._config_slider_int("Позиция X, %", "VotePosX",
+                                        98, 0, 100, parent=_vote_row)
+                self._config_slider_int("Позиция Y, %", "VotePosY",
+                                        70, 0, 100, parent=_vote_row)
+            self._register_hover(bg_op, "OverlayOpacity", "Прозрачность фона",
+                                 bindable=False)
+            self._register_hover(tx_op, "OverlayOpacity", "Прозрачность текста",
+                                 bindable=False)
+            dpg.add_spacer(height=4, parent=card)
             dpg.add_separator(parent=card)
-            dpg.add_spacer(height=6, parent=card)
-            spec_cb = dpg.add_checkbox(
-                label="Список наблюдателей (в матче)",
-                default_value=self.config.get("EnableShowSpectators", False),
-                callback=self._on_toggle_spectators,
-                parent=card,
-            )
+            dpg.add_spacer(height=4, parent=card)
+            # Таймер бомбы и наблюдатели в ДВЕ колонки: панели настраиваются независимо, а вертикально вкладка
+            # короче.
+            with dpg.group(horizontal=True, horizontal_spacing=32, parent=card):
+                with dpg.group() as _bomb_col:
+                    # "Всегда" - пассивный режим карточки (см. BombTimerAlways).
+                    with dpg.group(horizontal=True, horizontal_spacing=16,
+                                   parent=_bomb_col) as _bomb_cb_row:
+                        self._config_checkbox("Включение таймера бомбы", "EnableESPBombTimer",
+                                              parent=_bomb_cb_row)
+                        self._config_checkbox("Всегда", "BombTimerAlways",
+                                              parent=_bomb_cb_row, default=True)
+                    self._config_slider_int("Позиция X, %", "BombTimerPosX", 2, 0, 100,
+                                            parent=_bomb_col)
+                    self._config_slider_int("Позиция Y, %", "BombTimerPosY", 33, 0, 100,
+                                            parent=_bomb_col)
+                with dpg.group() as _spec_col:
+                    with dpg.group(horizontal=True, horizontal_spacing=16,
+                                   parent=_spec_col) as _spec_cb_row:
+                        spec_cb = dpg.add_checkbox(
+                            label="Список наблюдателей",
+                            default_value=self.config.get("EnableShowSpectators", False),
+                            callback=self._on_toggle_spectators,
+                            parent=_spec_cb_row,
+                        )
+                        dpg.bind_item_theme(spec_cb, self.cb_theme)
+                        # Пассивный режим: панель видна и при пустом списке.
+                        self._config_checkbox("Всегда", "SpectatorAlways",
+                                              parent=_spec_cb_row, default=False)
+                    self._config_slider_int("Позиция X, %", "SpectatorPosX", 98, 0, 100,
+                                            parent=_spec_col)
+                    self._config_slider_int("Позиция Y, %", "SpectatorPosY", 50, 0, 100,
+                                            parent=_spec_col)
             if "EnableShowSpectators" in self._toggle_labels:
                 self._register_hover(spec_cb, "EnableShowSpectators")
             try:
@@ -2584,80 +3281,88 @@ class NERON_GUI:
                 dpg.set_item_callback(spec_cb, wrapped)
             except Exception:
                 pass
-            self._config_slider_int("Позиция списка X, %", "SpectatorPosX", 98, 0, 100, parent=card)
-            self._config_slider_int("Позиция списка Y, %", "SpectatorPosY", 50, 0, 100, parent=card)
-            dpg.add_spacer(height=8, parent=card)
+            dpg.add_spacer(height=4, parent=card)
             dpg.add_separator(parent=card)
-            dpg.add_spacer(height=6, parent=card)
-            self._config_checkbox("Включить радар", "EnableRadar", parent=card)
-            self._config_checkbox("Центрировать на игроке", "RadarCenterOnPlayer", parent=card)
-            self._config_checkbox("Отразить радар по X", "RadarFlipX", parent=card)
-            self._config_checkbox("Отразить радар по Y", "RadarFlipY", parent=card)
-            self._config_checkbox("Радар крутится за игроком", "RadarRotate", parent=card)
-            self._config_checkbox("Цвета игроков (как в игре)", "RadarColorTeammates", parent=card)
-            dpg.add_text(
-                "Враги цветные всегда; галочка красит так же союзников.",
-                color=self.palette["text_subtle"], parent=card, wrap=520,
-            )
-            dpg.add_spacer(height=8, parent=card)
-            dpg.add_separator(parent=card)
-            dpg.add_spacer(height=6, parent=card)
-            # Состояние кэша карт: на чистой машине кэш строится сам при
-            # первом входе на карту (5-15 с, оверлей на это время подвисает).
-            dpg.add_text("Кэш карт",
-                         color=self.palette["text_muted"], parent=card)
-            self._cache_status_text = dpg.add_text(
-                "", color=self.palette["text_subtle"], parent=card, wrap=520)
-            dpg.add_text(
-                "Строится при первом входе на карту (5-15 с), дальше карта "
-                "грузится мгновенно.",
-                color=self.palette["text_subtle"], parent=card, wrap=520,
-            )
-            dpg.add_spacer(height=6, parent=card)
-            self._config_slider_float("Приближение радара", "RadarZoom", 1.0, 0.25, 4.0,
-                                      parent=card, format="%.2f")
-            self._config_slider_int("Позиция радара X, %", "RadarPosX", 85, 0, 100, parent=card)
-            self._config_slider_int("Позиция радара Y, %", "RadarPosY", 15, 0, 100, parent=card)
-            self._config_slider_int("Размер радара, px", "RadarSize", 240, 100, 400, parent=card)
+            dpg.add_spacer(height=4, parent=card)
+            # Радар: слева переключатели, справа его ползунки (компактно).
+            with dpg.group(horizontal=True, horizontal_spacing=28, parent=card):
+                with dpg.group() as _radar_cb_col:
+                    self._config_checkbox("Включить радар", "EnableRadar",
+                                          parent=_radar_cb_col)
+                    self._config_checkbox("Центрировать на игроке", "RadarCenterOnPlayer",
+                                          parent=_radar_cb_col)
+                    self._config_checkbox("Радар крутится за игроком", "RadarRotate",
+                                          parent=_radar_cb_col)
+                    radar_ct_cb = self._config_checkbox("Цвета игроков (как в игре)",
+                                                        "RadarColorTeammates",
+                                                        parent=_radar_cb_col)
+                    self._register_hover(radar_ct_cb, "RadarColorTeammates",
+                                         "Цвета игроков (как в игре)", bindable=False)
+                    # Состояние кэша карт: на чистой машине кэш строится сам
+                    # при первом входе на карту (5-15 с, оверлей подвисает).
+                    dpg.add_spacer(height=6, parent=_radar_cb_col)
+                    cache_title = dpg.add_text("Кэш карт",
+                                               color=self.palette["text_muted"],
+                                               parent=_radar_cb_col)
+                    self._cache_status_text = dpg.add_text(
+                        "", color=self.palette["text_subtle"],
+                        parent=_radar_cb_col, wrap=320)
+                    self._register_hover(cache_title, "BvhCache", "Кэш карт",
+                                         bindable=False)
+                    # Фиксированная ширина левой колонки: иначе колонка ползунков радара начиналась левее (x=407), чем
+                    # у диагностики (x=447) - «ползунки должны начинаться из одного места». 246 - ширина…
+                    dpg.add_spacer(width=246, height=0, parent=_radar_cb_col)
+                with dpg.group() as _radar_sl_col:
+                    self._config_slider_float("Приближение радара", "RadarZoom", 1.0, 0.25, 4.0,
+                                              parent=_radar_sl_col, format="%.2f")
+                    self._config_slider_int("Позиция X, %", "RadarPosX", 85, 0, 100,
+                                            parent=_radar_sl_col)
+                    self._config_slider_int("Позиция Y, %", "RadarPosY", 15, 0, 100,
+                                            parent=_radar_sl_col)
+                    self._config_slider_int("Размер радара, px", "RadarSize", 240, 100, 400,
+                                            parent=_radar_sl_col)
+                    self._config_slider_int("Прозрачность фона, %",
+                                            "RadarBgOpacity", 92, 0, 100,
+                                            parent=_radar_sl_col)
 
             # --- Панель диагностики оверлея (бывшая «временная линейка») ---
-            # Простым языком: сколько кадров даёт оверлей, сколько длится кадр
-            # и был ли худший кадр (рывок), сколько занял наш код и ожидание.
-            dpg.add_spacer(height=8, parent=card)
+            # Простым языком: сколько кадров даёт оверлей, сколько длится кадр и был ли худший кадр (рывок),
+            # сколько занял наш код и ожидание. Слева - что показывать, справа - где и как.
+            dpg.add_spacer(height=4, parent=card)
             dpg.add_separator(parent=card)
-            dpg.add_spacer(height=6, parent=card)
+            dpg.add_spacer(height=4, parent=card)
             dpg.add_text("Диагностика оверлея",
                          color=self.palette["text_muted"], parent=card)
-            dpg.add_text(
-                "Показывает плавность оверлея. Позиция - в % экрана, как у "
-                "таймера бомбы и других панелей.",
-                color=self.palette["text_subtle"], parent=card, wrap=520,
-            )
-            self._config_checkbox("Показывать панель диагностики",
-                                  "OverlayDiagVisible", parent=card)
-            self._config_checkbox("Показывать кадры/с", "OverlayDiagShowFps",
-                                  default=True, parent=card)
-            self._config_checkbox("Показывать время кадра и рывки",
-                                  "OverlayDiagShowTimings", default=True,
-                                  parent=card)
-            self._config_checkbox("Показывать график плавности",
-                                  "OverlayDiagShowGraph", default=True,
-                                  parent=card)
-            self._config_slider_int("Позиция панели X, %", "OverlayDiagPosX",
-                                    2, 0, 100, parent=card)
-            self._config_slider_int("Позиция панели Y, %", "OverlayDiagPosY",
-                                    33, 0, 100, parent=card)
-            self._config_slider_int("Размер текста, %", "OverlayDiagScale",
-                                    100, 50, 250, parent=card)
-            self._config_slider_int("Длина графика, с", "OverlayDiagGraphSec",
-                                    8, 3, 30, parent=card)
-            self._config_slider_int("Прозрачность фона, %", "OverlayDiagBgOpacity",
-                                    55, 0, 100, parent=card)
-            self._config_slider_int("Прозрачность текста, %", "OverlayDiagTextOpacity",
-                                    100, 0, 100, parent=card)
+            with dpg.group(horizontal=True, horizontal_spacing=28, parent=card):
+                with dpg.group() as _diag_cb_col:
+                    diag_cb = self._config_checkbox("Показывать панель диагностики",
+                                                    "OverlayDiagVisible",
+                                                    parent=_diag_cb_col)
+                    self._register_hover(diag_cb, "OverlayDiagVisible",
+                                         "Показывать панель диагностики", bindable=False)
+                    self._config_checkbox("Показывать кадры/с", "OverlayDiagShowFps",
+                                          default=True, parent=_diag_cb_col)
+                    self._config_checkbox("Показывать время кадра и рывки",
+                                          "OverlayDiagShowTimings", default=True,
+                                          parent=_diag_cb_col)
+                    self._config_checkbox("Показывать график плавности",
+                                          "OverlayDiagShowGraph", default=True,
+                                          parent=_diag_cb_col)
+                with dpg.group() as _diag_sl_col:
+                    self._config_slider_int("Позиция панели X, %", "OverlayDiagPosX",
+                                            2, 0, 100, parent=_diag_sl_col)
+                    self._config_slider_int("Позиция панели Y, %", "OverlayDiagPosY",
+                                            33, 0, 100, parent=_diag_sl_col)
+                    self._config_slider_int("Размер текста, %", "OverlayDiagScale",
+                                            100, 50, 250, parent=_diag_sl_col)
+                    self._config_slider_int("Длина графика, с", "OverlayDiagGraphSec",
+                                            8, 3, 30, parent=_diag_sl_col)
+                    # Та же фиксированная ширина, что у радара: обе колонки
+                    # ползунков начинаются с одной вертикали (x=447).
+                    dpg.add_spacer(width=246, height=0, parent=_diag_cb_col)
 
     def _build_tab_bhop(self):
-        with dpg.tab(label="Бхоп") as tab:
+        with self._tab_page("Бхоп") as tab:
             self._bind_tab(tab, "Бхоп")
             card = self._tab_card("Баннихоп и автострейф", "Настройка бхопа и автострейфа.")
 
@@ -2728,15 +3433,23 @@ class NERON_GUI:
         окна в игре - ползунки X/Y (% от монитора), чекбоксы "показывать ли
         функцию в списке". Колонки - обычные группы (не child_window): child
         в горизонтальной группе растягивается на всю высоту ряда (баг v8.3)."""
-        with dpg.tab(label="Активные функции") as tab:
+        with self._tab_page("Активные функции") as tab:
             self._bind_tab(tab, "Активные функции")
             card = self._tab_card("Активные функции", "Вывод активных функций")
-            al_cb = dpg.add_checkbox(
-                label="Включение активных функций",
-                default_value=bool(self._config_get("EnableActiveList", True)),
-                callback=self._on_toggle_active_list,
-                parent=card,
-            )
+            # Мастер-галочка и «Всегда» - в одном ряду (как на «Оверлее»):
+            # отдельная строка выталкивала низ карточки.
+            with dpg.group(horizontal=True, horizontal_spacing=16, parent=card):
+                al_cb = dpg.add_checkbox(
+                    label="Включение активных функций",
+                    default_value=bool(self._config_get("EnableActiveList", True)),
+                    callback=self._on_toggle_active_list,
+                )
+                dpg.bind_item_theme(al_cb, self.cb_theme)
+                self._widget_reg[al_cb] = ("EnableActiveList", bool, True, None)
+                # Пассивный режим: панель видна и когда ни одна функция не активна (дефолт - прежнее поведение).
+                # Выкл -> панель исчезает в покое и появляется только при активных функциях.
+                self._config_checkbox("Всегда", "ActiveListAlways",
+                                      parent=dpg.last_container(), default=True)
             dpg.add_spacer(height=8, parent=card)
             # Хоткей - как у остальных функций: всплывающий попап на галочке
             # (кнопка бинда пишет ToggleKey_EnableActiveList, сброс обнуляет).
@@ -2764,15 +3477,13 @@ class NERON_GUI:
             except Exception:
                 pass
             dpg.add_spacer(height=8, parent=card)
-            dpg.add_text("Окно со списком показывается в игре (поверх CS2).",
-                         color=self.palette["text_subtle"], parent=card)
-            dpg.add_text("Позиция ниже - в % от краёв монитора: 0 = левый верх, 100 = правый низ.",
-                         color=self.palette["text_subtle"], parent=card)
-            # Ползунки позиции окна в игре (% от монитора). Пишут штатно:
-            # _on_widget_change -> SharedOptions, оверлей берёт позицию из
-            # local_opts (обновляется раз в 100 мс в главном цикле main.py).
-            self._config_slider_int("Позиция окна X, %", "ActiveListPosX", 70, 0, 100, parent=card)
-            self._config_slider_int("Позиция окна Y, %", "ActiveListPosY", 4, 0, 100, parent=card)
+            # Ползунки позиции окна в игре (% от монитора).
+            al_px = self._config_slider_int("Позиция окна X, %", "ActiveListPosX", 70, 0, 100, parent=card)
+            al_py = self._config_slider_int("Позиция окна Y, %", "ActiveListPosY", 4, 0, 100, parent=card)
+            self._register_hover(al_px, "ActiveListPos", "Позиция окна X",
+                                 bindable=False)
+            self._register_hover(al_py, "ActiveListPos", "Позиция окна Y",
+                                 bindable=False)
             dpg.add_spacer(height=6, parent=card)
             dpg.add_separator(parent=card)
             dpg.add_spacer(height=6, parent=card)
@@ -2787,30 +3498,22 @@ class NERON_GUI:
                 for key, label in feats[half:]:
                     self._config_checkbox(label, "ListShow_" + key, default=True, parent=right_col)
 
-    # ==================== Вкладка "Конфигурации" ====================
-    # Профили настроек: cfg/<имя>.json + бинды в cfg/_binds.json.
-    # Создание - снапшот текущих настроек. Загрузка - apply_profile
-    # (единый путь с хоткеем: update в ManagedConfig -> автосейв
-    # settings.json + config_ts в SharedFlags -> _sync_all_widgets).
-    # Список перестраивается при смене сигнатуры (имена+бинды),
-    # опрос раз в 1 с и только на активной вкладке.
+    # --- Вкладка "Конфигурации" ---
+    # Профили настроек: cfg/<имя>.json + бинды в cfg/_binds.json. Создание - снапшот текущих настроек.
 
     def _build_tab_configs(self):
-        with dpg.tab(label="Конфигурации") as tab:
+        with self._tab_page("Конфигурации") as tab:
             self._bind_tab(tab, "Конфигурации")
             self._cfg_tab = tab
-            card = self._tab_card("Конфигурации", "Созданные вами конфигурации настроек.")
+            card = self._tab_card("Конфигурации", "Сохранение и загрузка конфигураций настроек.")
             with dpg.group(horizontal=True, horizontal_spacing=8, parent=card):
                 self._cfg_name_input = dpg.add_input_text(
                     hint="Имя конфигурации",
                     width=260,
                 )
                 dpg.add_button(label="Создать", width=110, callback=self._on_cfg_create)
-            dpg.add_text(
-                "Профиль сохраняет все текущие настройки. Загрузка применяет их мгновенно.",
-                color=self.palette["text_subtle"],
-                parent=card,
-            )
+            self._register_hover(self._cfg_name_input, "Profiles",
+                                 "Конфигурации", bindable=False)
             dpg.add_spacer(height=6, parent=card)
             dpg.add_separator(parent=card)
             dpg.add_spacer(height=6, parent=card)
@@ -2882,7 +3585,8 @@ class NERON_GUI:
             snapshot = dict(self.config.items())
         except Exception as e:
             logutil.debug(f"[gui] cfg snapshot failed: {e}")
-            snapshot = dict(self._config_get("__all__", {}) or {})
+            self._cfg_set_status(f"Не удалось снять настройки: {e}", ok=False)
+            return
         if self.cfgmgr.save(name, snapshot):
             try:
                 dpg.set_value(self._cfg_name_input, "")
@@ -2926,48 +3630,49 @@ class NERON_GUI:
         else:
             self._cfg_set_status(f"Не удалось удалить '{name}'", ok=False)
 
-    # ==================== Вкладка «Обводка» (glow) ====================
+    # --- Вкладка «Обводка» ---
     def _build_tab_glow(self):
-        """Обводка персонажей (glow). Настройки пишутся в общий конфиг
+        """Обводка игроков и их оружия. Настройки пишутся в общий конфиг
         (self._config_set -> SharedOptions); воркер features/glow.py читает
         их раз в кадр и патчит блок glow у сущности."""
-        with dpg.tab(label="Обводка") as tab:
+        with self._tab_page("Обводка") as tab:
             self._bind_tab(tab, "Обводка")
-            card = self._tab_card("Обводка", "Обводка персонажей, так называемый glow.")
+            card = self._tab_card("Обводка", "Обводка игроков сквозь стены.")
 
-            self._config_checkbox("Включить обводку", "EnableGlow", parent=card)
+            self._config_checkbox("Включить обводку игроков", "EnableGlow", parent=card)
 
             dpg.add_spacer(height=8, parent=card)
             dpg.add_separator(parent=card)
             dpg.add_spacer(height=8, parent=card)
 
-            # Селектор режима - тот же виджет, что у тригера и точки ноускопа
-            # (выплывающий список _config_combo_map: подпись в списке, "Team"/
-            # "Health"/"Custom" в конфиге), а не радиокнопки с заголовком.
-            self._config_combo_map(
+            # Селектор режима - тот же виджет, что у тригера и точки ноускопа (выплывающий список
+            # _config_combo_map: подпись в списке, "Team"/ "Health"/"Custom" в конфиге), а не радиокнопки с…
+            glow_mode_cb = self._config_combo_map(
                 "Режим цвета", "GlowMode",
-                [("По командам (КТ/Т)", "Team"),
-                 ("По здоровью (HP)", "Health"),
+                [("По командам", "Team"),
+                 ("По здоровью", "Health"),
                  ("Пользовательские", "Custom"),
-                 ("Цвет игрока в игре", "Player")],
+                 ("Цвет в команде", "Player")],
                 "Team", parent=card)
-            dpg.add_spacer(height=4, parent=card)
-            dpg.add_text(
-                "«По командам» и «По здоровью» берут цвета из игры (КТ - синий, "
-                "Т - оранжевый / по остатку HP), свои цвета там не используются.\n"
-                "«Цвет игрока в игре» - индивидуальный цвет каждого игрока: "
-                "в CS2 в команде из 5 человек каждому выдаётся свой цвет из "
-                "палитры (голубой, зелёный, жёлтый, оранжевый, фиолетовый) - "
-                "тот же, что видно в игре на миникарте и в табло.",
-                color=self.palette["text_subtle"], parent=card, wrap=520,
-            )
-
+            self._register_hover(glow_mode_cb, "GlowMode", "Режим цвета",
+                                 bindable=False)
+            # Пояснения к режимам обводки - в hover-попапе у комбобокса
+            # (DESCRIPTIONS["GlowMode"]), карточка остаётся короткой.
             dpg.add_spacer(height=8, parent=card)
             dpg.add_separator(parent=card)
             dpg.add_spacer(height=8, parent=card)
 
             self._config_checkbox("Показывать врагов", "GlowShowEnemies", parent=card)
             self._config_checkbox("Показывать союзников", "GlowShowAllies", parent=card)
+
+            dpg.add_spacer(height=8, parent=card)
+            dpg.add_separator(parent=card)
+            dpg.add_spacer(height=8, parent=card)
+
+            # Обводка оружия: отдельная галочка, работает независимо от обводки игроков (у оружия свой
+            # glow-блок в той же структуре C_BaseModelEntity).
+            self._config_checkbox("Обводка оружия на земле",
+                                  "EnableGlowWeapons", parent=card)
 
             dpg.add_spacer(height=8, parent=card)
             dpg.add_separator(parent=card)

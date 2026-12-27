@@ -1,3 +1,16 @@
+# -*- coding: utf-8 -*-
+"""Окна чита: убрать из панели задач и из Alt+Tab.
+
+WS_EX_TOOLWINDOW вместо WS_EX_APPWINDOW: окно перестаёт отображаться в
+панели задач и в Alt+Tab, но продолжает работать (оверлей рисуется, GUI
+кликабелен). Функционал не теряется - меняется только видимость в списке
+окон.
+
+Иконку окна ставить нечем: Windows 11 рисует в панели задач иконку
+приложения (exe), а не WM_SETICON окна, - поэтому своей иконки в панели
+задач не добиться (и не нужно: окна оттуда убраны, а окно настроек
+открывается хоткеем).
+"""
 from __future__ import annotations
 
 import ctypes
@@ -42,10 +55,7 @@ SWP_NOZORDER = 0x0004
 SWP_NOACTIVATE = 0x0010
 SWP_FRAMECHANGED = 0x0020
 
-# SHChangeNotify(SHCNE_ASSOCCHANGED) - Explorer пересчитывает кнопки панели
-# задач. Нужно после скрытия окна: если окно успело побывать в панели
-# (старая сборка/окно показано до скрытия), Explorer оставляет "призрачную"
-# кнопку с иконкой приложения - вот откуда был "питон" в панели задач.
+# SHChangeNotify(SHCNE_ASSOCCHANGED) - Explorer пересчитывает кнопки панели задач.
 SHCNE_ASSOCCHANGED = 0x08000000
 SHCNF_IDLIST = 0x0000
 _last_poke = 0.0
@@ -95,10 +105,9 @@ def _find_window(title):
         return 0
 
 
-# --- ITaskbarList::DeleteTab -------------------------------------------------
-# WS_EX_TOOLWINDOW прячет кнопку не всегда: Explorer создаёт её по факту
-# показа окна, и смена стиля после этого кнопку не убирает. DeleteTab -
-# официальный COM-способ удалить кнопку у уже созданного окна.
+# --- ITaskbarList::DeleteTab ---
+# WS_EX_TOOLWINDOW прячет кнопку не всегда: Explorer создаёт её по факту показа окна, и смена
+# стиля после этого кнопку не убирает.
 class _GUID(ctypes.Structure):
     _fields_ = [("Data1", ctypes.c_ulong),
                 ("Data2", ctypes.c_ushort),
@@ -122,8 +131,11 @@ def _delete_tab(hwnd):
 
     Возвращает строку с HRESULT-ами для лога (или None, если COM не дал
     объект). Ошибки не пробрасываются: это косметика."""
+    _ole32 = None
+    hr_ci = -1
     try:
         ole32 = ctypes.WinDLL("ole32")
+        _ole32 = ole32
         hr_ci = ole32.CoInitializeEx(None, 0x2)  # STA; RPC_E_CHANGED_MODE ок
         p = ctypes.c_void_p()
         hr = ole32.CoCreateInstance(ctypes.byref(_CLSID_TASKBAR_LIST), None, 1,
@@ -143,6 +155,14 @@ def _delete_tab(hwnd):
                 % (hr_init & 0xFFFFFFFF, hr_del & 0xFFFFFFFF))
     except Exception as e:
         return "DeleteTab FAILED: %r" % (e,)
+    finally:
+        # CoInitializeEx вернул S_OK (0) или S_FALSE (1) - балансный
+        # CoUninitialize обязателен (иначе копим COM-апартамент на потоках).
+        if _ole32 is not None and hr_ci in (0, 1):
+            try:
+                _ole32.CoUninitialize()
+            except Exception:
+                pass
 
 
 def _get_exstyle(hwnd):
@@ -191,6 +211,10 @@ def hide_from_taskbar(title, hard=False):
     try:
         ex = _get_exstyle(hwnd)
         already = bool(ex & WS_EX_TOOLWINDOW) and not (ex & WS_EX_APPWINDOW)
+        if already and not hard:
+            # Уже tool-окно: не дёргаем SetWindowPos/COM и не пишем в лог
+            # на каждый вызов ensure() (лог рос от периодических проверок).
+            return True
         ok = _apply_exstyle(hwnd, hard=hard)
         dt = _delete_tab(hwnd)
         _log("hide %r hwnd=%#x ex=%#x already=%s ok=%s dt=%s"

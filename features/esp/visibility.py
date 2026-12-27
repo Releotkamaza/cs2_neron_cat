@@ -1,13 +1,20 @@
 import math
 import time
+from array import array
 
 from functions import calculations as _calculations
 
 try:
     from features.bvh.math3 import Vec3
+    # Импорт API BVH один раз на модуль: раньше bvh_line_of_sight делал
+    # `from features.bvh import trace_ray, get_collision` на КАЖДЫЙ луч
+    # (full-тир - 16-18 лучей на цель, десятки импортов за скан).
+    from features.bvh import trace_ray as _trace_ray, get_collision as _get_collision
     _BVH_OK = True
 except Exception:
     Vec3 = None
+    _trace_ray = None
+    _get_collision = None
     _BVH_OK = False
 
 # ==================== Удержание видимости (hold) ====================
@@ -16,19 +23,26 @@ except Exception:
 # Дым НЕ перекрывается hold: _apply_visibility проверяет smoke_blocks
 # отдельно и при дыме сбрасывает видимость безусловно.
 VISIBLE_HOLD_SEC = 0.75
+VISIBLE_HOLD_CLEAN_SEC = 0.5
 _visible_hold_cache = {}   # pawn_addr -> timestamp последнего visible=True
+_visible_hold_clean_ts = 0.0
 
 
 def touch_visible_hold(pawn_addr: int, now: float | None = None) -> None:
+    global _visible_hold_clean_ts
     if now is None:
-        now = time.time()
+        now = time.monotonic()
     _visible_hold_cache[int(pawn_addr)] = now
-    cutoff = now - VISIBLE_HOLD_SEC
-    for k in [k for k, v in _visible_hold_cache.items() if v < cutoff]:
-        try:
-            del _visible_hold_cache[k]
-        except Exception:
-            pass
+    # Чистка - не чаще раза в VISIBLE_HOLD_CLEAN_SEC: раньше на каждый
+    # видимый таргет строился список ключей всего dict.
+    if now - _visible_hold_clean_ts >= VISIBLE_HOLD_CLEAN_SEC:
+        _visible_hold_clean_ts = now
+        cutoff = now - VISIBLE_HOLD_SEC
+        for k in [k for k, v in _visible_hold_cache.items() if v < cutoff]:
+            try:
+                del _visible_hold_cache[k]
+            except Exception:
+                pass
 
 
 def bvh_available() -> bool:
@@ -48,6 +62,16 @@ def bvh_available() -> bool:
         return False
 
 
+class _Pt3:
+    """Минимальный носитель .x/.y/.z для smoke_blocks_segment."""
+    __slots__ = ("x", "y", "z")
+
+    def __init__(self, x, y, z):
+        self.x = x
+        self.y = y
+        self.z = z
+
+
 def _xyz(p):
     """(x, y, z) из Vector3/кортежа/любого объекта с полями."""
     try:
@@ -63,14 +87,13 @@ def bvh_line_of_sight(eye, target, tol: float = 1.5) -> bool:
     Учитывает стены; стёкла/кусты не фильтруются (нет данных о материалах
     в текущем парсере) — это ограничение."""
     try:
-        if not _BVH_OK or Vec3 is None:
+        if not _BVH_OK or Vec3 is None or _trace_ray is None or _get_collision is None:
             return True
-        from features.bvh import trace_ray, get_collision
-        if not get_collision().valid():
+        if not _get_collision().valid():
             return True
         ex, ey, ez = _xyz(eye)
         tx, ty, tz = _xyz(target)
-        res = trace_ray((ex, ey, ez), (tx, ty, tz))
+        res = _trace_ray((ex, ey, ez), (tx, ty, tz))
         if res is None:
             return True
         # res содержит dist до первого попадания
@@ -163,6 +186,8 @@ def bvh_points_visible(eye, points) -> bool:
 
     Точки готовит body_visibility_points (центр + бока). Любой чистый луч
     означает, что какая-то часть тела открыта - цель видима.
+    Трассировка - одним батчем (`_trace_points_visibility`), как в
+    compute_visibility.
     """
     try:
         if not bvh_available():
@@ -170,17 +195,14 @@ def bvh_points_visible(eye, points) -> bool:
         pts = [p for p in (points or []) if p is not None]
         if not pts:
             return True
-        for p in pts:
-            if bvh_line_of_sight(eye, p):
-                return True
-        return False
+        return any(_trace_points_visibility(eye, pts))
     except Exception:
         return True
 
 
 def visible_hold_active(pawn_addr: int, now: float | None = None) -> bool:
     if now is None:
-        now = time.time()
+        now = time.monotonic()
     ts = _visible_hold_cache.get(int(pawn_addr))
     return ts is not None and (now - ts) <= VISIBLE_HOLD_SEC
 
@@ -291,16 +313,20 @@ def _simple_bone_visibility(eye, bones, head, pelvis):
     chest_any = bool(chest_v or chest_l or chest_r)
     # Нет данных таза - не гасим ноги: регион наследует видимость груди.
     pelvis_any = bool(pelvis_v) if has_pelvis else chest_any
+    # Боковые лучи различают руки: раньше здесь стоял chest_any, который
+    # уже включает оба бока, - arm_L/arm_R были тождественны chest_any.
+    arm_l = bool(chest_v or chest_l)
+    arm_r = bool(chest_v or chest_r)
     bone_vis = {
         "head": bool(head_v),
         "neck": bool(head_v or chest_any),
         "chest": chest_any,
-        "arm_upper_L": bool(chest_any or chest_l),
-        "arm_lower_L": bool(chest_any or chest_l),
-        "hand_L": bool(chest_any or chest_l),
-        "arm_upper_R": bool(chest_any or chest_r),
-        "arm_lower_R": bool(chest_any or chest_r),
-        "hand_R": bool(chest_any or chest_r),
+        "arm_upper_L": arm_l,
+        "arm_lower_L": arm_l,
+        "hand_L": arm_l,
+        "arm_upper_R": arm_r,
+        "arm_lower_R": arm_r,
+        "hand_R": arm_r,
         "pelvis": pelvis_any,
         "leg_upper_L": pelvis_any,
         "leg_lower_L": pelvis_any,
@@ -313,16 +339,31 @@ def _simple_bone_visibility(eye, bones, head, pelvis):
 
 
 def compute_visibility(eye, bones, head, pelvis, tier="simple"):
-    """(visible, bone_vis) для цели. bone_vis=None - кости не считались."""
+    """(visible, bone_vis) для цели. bone_vis=None - кости не считались.
+
+    Одиночная проверка (аимбот/триггер) идёт через общий батч-трассировщик
+    `_trace_points_visibility` (один cffi-вызов native.trace_batch на цель
+    вместо луча на точку), логика подготовки/сборки - та же, что у
+    get_visibility_batch."""
     if not bvh_available():
         return True, None
-    if not bones:
-        pts = body_visibility_points(eye, head, pelvis)
-        return bvh_points_visible(eye, pts), None
-    if tier == "full":
-        bvis = _full_bone_visibility(eye, bones, head)
-        return (any(bvis.values()) if bvis else True), bvis
-    return _simple_bone_visibility(eye, bones, head, pelvis)
+    try:
+        pts, kind, meta = _prepare_vis_rays(eye, bones, head, pelvis, tier)
+    except Exception:
+        return True, None
+    if pts is None:
+        # Готовая ветка (например, нет головы в simple).
+        return kind
+    if not pts:
+        return True, None
+    try:
+        flags = _trace_points_visibility(eye, pts)
+    except Exception:
+        return True, None
+    try:
+        return _finish_vis_rays(flags, kind, meta)
+    except Exception:
+        return True, None
 
 
 def smoke_blocks(eye, target, smokes, now=None) -> bool:
@@ -332,11 +373,17 @@ def smoke_blocks(eye, target, smokes, now=None) -> bool:
     триггер считают цель за смоком невидимой ВСЕГДА, независимо от
     EnableNoSmoke (дым визуально убран, но физически цель за ним не видна).
     """
-    if not smokes or target is None:
+    if not smokes or eye is None or target is None:
         return False
     try:
+        # smoke_blocks_segment читает eye.x/target.x: кортежи (например,
+        # из батч-вызова) молча давали False - нормализуем через _xyz.
+        ex, ey, ez = _xyz(eye)
+        tx, ty, tz = _xyz(target)
+        eye_p = _Pt3(ex, ey, ez)
+        tgt_p = _Pt3(tx, ty, tz)
         return bool(_calculations.smoke_blocks_segment(
-            eye, target, smokes, _calculations.SMOKE_RADIUS, now=now))
+            eye_p, tgt_p, smokes, _calculations.SMOKE_RADIUS, now=now))
     except Exception:
         return False
 
@@ -372,6 +419,10 @@ def get_visibility(pawn_addr, eye, bones, head, pelvis, tier="simple",
     """
     if now is None:
         now = time.time()
+    # Кэш BVH живёт на monotonic: перевод системных часов назад не
+    # «замораживает» его. `now` (wall) нужен только дыму - timestamps смоков
+    # приходят из другого процесса в стенном времени.
+    mono = time.monotonic()
 
     # 1. Зона: за пределами ±90° лучи не нужны.
     if forward is not None and head is not None:
@@ -389,7 +440,7 @@ def get_visibility(pawn_addr, eye, bones, head, pelvis, tier="simple",
     # 3. BVH — кэш по павну.
     key = int(pawn_addr)
     cached = _vis_cache.get(key)
-    if cached is not None and (now - cached[1]) < VIS_INTERVAL_SEC:
+    if cached is not None and (mono - cached[1]) < VIS_INTERVAL_SEC:
         c_tier, _c_ts, c_vis, c_bvis = cached
         # full точнее simple: simple-запрос довольствуется full.
         if c_tier == "full" or tier == "simple":
@@ -399,6 +450,12 @@ def get_visibility(pawn_addr, eye, bones, head, pelvis, tier="simple",
         visible, bone_vis = compute_visibility(eye, bones, head, pelvis, tier)
     except Exception:
         visible, bone_vis = True, None
+    _store_vis(key, tier, mono, visible, bone_vis)
+    return visible, bone_vis
+
+
+def _store_vis(key, tier, now, visible, bone_vis):
+    """Положить результат в общий кэш видимости с той же чисткой, что и раньше."""
     _vis_cache[key] = (tier, now, visible, bone_vis)
     if len(_vis_cache) > 64:
         cutoff = now - 5.0
@@ -408,4 +465,305 @@ def get_visibility(pawn_addr, eye, bones, head, pelvis, tier="simple",
             oldest = sorted(_vis_cache.items(), key=lambda kv: kv[1][1])
             for k, _v in oldest[:len(_vis_cache) - 64]:
                 _vis_cache.pop(k, None)
-    return visible, bone_vis
+
+
+# ==================== Батч-видимость (нативный BVH) ====================
+# Один вызов C-трассировщика на все лучи кадра сканера: вместо 30-70
+# питоновских DDA-циклов под GIL (0.8-2.8 мс одним куском -> микрофриз
+# рендера) - десятки микросекунд. Логика (зоны, дым, кэш, тиры) 1:1 с
+# get_visibility/compute_visibility, чтобы ESP/триггер/аим видели одно и то же.
+
+def _trace_points_visibility(eye, points):
+    """Видимость списка точек одним батчем лучей: list[bool] той же длины.
+
+    Семантика 1:1 с bvh_line_of_sight: нет BVH/нет попадания/хит ближе 1.0 ->
+    True; хит до цели ближе (total - 1.5) -> False (стена).
+    """
+    n = len(points)
+    if n == 0:
+        return []
+    try:
+        if _get_collision is None:
+            return [True] * n
+        col = _get_collision()
+        if not col.valid():
+            return [True] * n
+        bvh = col._current()
+        ex, ey, ez = _xyz(eye)
+    except Exception:
+        return [True] * n
+
+    try:
+        from features.bvh import native
+        use_native = native.available()
+    except Exception:
+        native = None
+        use_native = False
+
+    if not use_native:
+        try:
+            return [bvh_line_of_sight(eye, p) for p in points]
+        except Exception:
+            return [True] * n
+
+    rays = array("d")
+    ext = rays.extend
+    totals = []
+    t_append = totals.append
+    for p in points:
+        try:
+            tx, ty, tz = _xyz(p)
+        except Exception:
+            tx = ty = tz = float("nan")
+        dx = tx - ex
+        dy = ty - ey
+        dz = tz - ez
+        t_append(math.sqrt(dx * dx + dy * dy + dz * dz))
+        ext((ex, ey, ez, tx, ty, tz))
+    try:
+        dists = native.trace_batch(bvh, rays, n)
+    except Exception:
+        dists = None
+    if dists is None:
+        try:
+            return [bvh_line_of_sight(eye, p) for p in points]
+        except Exception:
+            return [True] * n
+
+    out = []
+    o_append = out.append
+    for d, total in zip(dists, totals):
+        if d < 0.0:
+            o_append(True)
+        elif not math.isfinite(total):
+            o_append(True)
+        elif d < 1.0:
+            o_append(True)
+        elif d >= total - 1.5:
+            o_append(True)
+        else:
+            o_append(False)
+    return out
+
+
+def _prepare_vis_rays(eye, bones, head, pelvis, tier):
+    """Подготовить лучи цели: (points, kind, meta) либо (None, result, None).
+
+    kind: "full" (meta - имена костей), "simple" (meta - has_pelvis),
+    "body" (кости не переданы). result - готовый (visible, bone_vis) без лучей.
+    """
+    if tier == "full" and bones:
+        pts = []
+        names = []
+        p_append = pts.append
+        n_append = names.append
+        try:
+            items = list(bones.items())
+        except Exception:
+            items = []
+        for name, wp in items:
+            if name == "head" and head is not None:
+                wp = head
+            p_append(wp)
+            n_append(name)
+        if "head" not in names and head is not None:
+            p_append(head)
+            n_append("head")
+        return pts, "full", names
+
+    if bones:
+        # Точная копия подготовки _simple_bone_visibility.
+        try:
+            hx, hy, hz = _xyz(head)
+        except Exception:
+            return None, (True, None), None
+        head_p = (hx, hy, hz)
+        has_pelvis = False
+        px = py = pz = 0.0
+        try:
+            px, py, pz = _xyz(pelvis)
+            if px * px + py * py + pz * pz >= 1.0:
+                has_pelvis = True
+        except Exception:
+            has_pelvis = False
+        if not has_pelvis:
+            px, py, pz = hx, hy, hz
+        cx, cy, cz = (hx + px) * 0.5, (hy + py) * 0.5, (hz + pz) * 0.5
+        try:
+            ex, ey, _ez = _xyz(eye)
+            dx, dy = cx - ex, cy - ey
+            d = math.hypot(dx, dy)
+        except Exception:
+            d = 0.0
+        if d < 1e-3:
+            rx, ry = 1.0, 0.0
+        else:
+            rx, ry = -dy / d, dx / d
+        hw = SIMPLE_CHEST_HALF_WIDTH
+        pts = [
+            head_p,
+            (cx, cy, cz),
+            (cx + rx * hw, cy + ry * hw, cz),
+            (cx - rx * hw, cy - ry * hw, cz),
+        ]
+        if has_pelvis:
+            pts.append((px, py, pz))
+        return pts, "simple", has_pelvis
+
+    # Костей нет - как compute_visibility: точки тела (до 9) + any.
+    try:
+        pts = body_visibility_points(eye, head, pelvis)
+    except Exception:
+        pts = []
+    return pts, "body", None
+
+
+def _finish_vis_rays(vis, kind, meta):
+    """Собрать (visible, bone_vis) из флагов видимости лучей цели."""
+    if kind == "full":
+        bvis = {name: bool(v) for name, v in zip(meta, vis)}
+        return (any(bvis.values()) if bvis else True), bvis
+    if kind == "simple":
+        if not vis:
+            return False, None
+        head_v = bool(vis[0])
+        chest_v = bool(vis[1]) if len(vis) > 1 else False
+        chest_l = bool(vis[2]) if len(vis) > 2 else False
+        chest_r = bool(vis[3]) if len(vis) > 3 else False
+        has_pelvis = bool(meta)
+        pelvis_v = bool(vis[4]) if (has_pelvis and len(vis) > 4) else False
+        chest_any = bool(chest_v or chest_l or chest_r)
+        pelvis_any = bool(pelvis_v) if has_pelvis else chest_any
+        arm_l = bool(chest_v or chest_l)
+        arm_r = bool(chest_v or chest_r)
+        bone_vis = {
+            "head": head_v,
+            "neck": bool(head_v or chest_any),
+            "chest": chest_any,
+            "arm_upper_L": arm_l,
+            "arm_lower_L": arm_l,
+            "hand_L": arm_l,
+            "arm_upper_R": arm_r,
+            "arm_lower_R": arm_r,
+            "hand_R": arm_r,
+            "pelvis": pelvis_any,
+            "leg_upper_L": pelvis_any,
+            "leg_lower_L": pelvis_any,
+            "ankle_L": pelvis_any,
+            "leg_upper_R": pelvis_any,
+            "leg_lower_R": pelvis_any,
+            "ankle_R": pelvis_any,
+        }
+        return bool(head_v or chest_any or pelvis_any), bone_vis
+    # kind == "body"
+    visible = any(vis) if vis else True
+    return visible, None
+
+
+def get_visibility_batch(eye, items, smokes=None, forward=None, now=None):
+    """Единая батч-проверка видимости целей (ESP/сканер за один вызов).
+
+    items: последовательность (pawn_addr, bones, head, pelvis, tier).
+    Возвращает list[(visible, bone_vis)] в том же порядке.
+
+    Логика 1:1 с get_visibility: зона ±90° -> дым (всегда) -> общий кэш
+    _vis_cache по павну -> один пакет BVH-лучей на все непокрытые кэшем цели.
+    """
+    if now is None:
+        now = time.time()
+    mono = time.monotonic()   # TTL _vis_cache (см. get_visibility)
+    n = len(items)
+    results = [None] * n
+    pending = []   # (idx, key, bones, head, pelvis, tier)
+
+    for i, item in enumerate(items):
+        try:
+            pawn_addr, bones, head, pelvis, tier = item
+        except Exception:
+            results[i] = (True, None)
+            continue
+        # 1. Зона: за ±VIEW_SKIP_DEG лучи не нужны.
+        if forward is not None and head is not None:
+            try:
+                a = angle_to_point(eye, forward, head)
+            except Exception:
+                a = None
+            if a is not None and a > VIEW_SKIP_DEG:
+                results[i] = (False, None)
+                continue
+        # 2. Дым - всегда, до кэша BVH.
+        try:
+            if smoke_blocks(eye, head, smokes, now=now):
+                results[i] = (False, _false_bone_vis(bones))
+                continue
+        except Exception:
+            pass
+        # 3. Общий кэш по павну.
+        key = int(pawn_addr)
+        cached = _vis_cache.get(key)
+        if cached is not None and (mono - cached[1]) < VIS_INTERVAL_SEC:
+            c_tier, _c_ts, c_vis, c_bvis = cached
+            if c_tier == "full" or tier == "simple":
+                results[i] = (c_vis, c_bvis)
+                continue
+        pending.append((i, key, bones, head, pelvis, tier))
+
+    if not pending:
+        return results
+
+    try:
+        ok_bvh = bvh_available()
+    except Exception:
+        ok_bvh = False
+    if not ok_bvh:
+        for idx, key, _bones, _head, _pelvis, tier in pending:
+            try:
+                _store_vis(key, tier, mono, True, None)
+            except Exception:
+                pass
+            results[idx] = (True, None)
+        return results
+
+    # Подготовка лучей всех непокрытых целей в один плоский список.
+    all_pts = []
+    specs = []      # (idx, key, tier, kind, meta, start, count)
+    for idx, key, bones, head, pelvis, tier in pending:
+        try:
+            pts, kind_or_res, meta = _prepare_vis_rays(
+                eye, bones, head, pelvis, tier)
+        except Exception:
+            pts, kind_or_res, meta = None, (True, None), None
+        if pts is None:
+            # Готовая ветка (например, нет головы в simple).
+            vis_res = kind_or_res
+            try:
+                _store_vis(key, tier, mono, vis_res[0], vis_res[1])
+            except Exception:
+                pass
+            results[idx] = vis_res
+            continue
+        start = len(all_pts)
+        if pts:
+            all_pts.extend(pts)
+        specs.append((idx, key, tier, kind_or_res, meta, start, len(pts)))
+
+    if specs:
+        try:
+            flags = _trace_points_visibility(eye, all_pts)
+        except Exception:
+            flags = [True] * len(all_pts)
+        for idx, key, tier, kind, meta, start, count in specs:
+            try:
+                vis_res = _finish_vis_rays(flags[start:start + count], kind, meta)
+            except Exception:
+                vis_res = (True, None)
+            try:
+                _store_vis(key, tier, mono, vis_res[0], vis_res[1])
+            except Exception:
+                pass
+            results[idx] = vis_res
+
+    for i in range(n):
+        if results[i] is None:
+            results[i] = (True, None)
+    return results

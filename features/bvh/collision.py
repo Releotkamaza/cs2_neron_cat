@@ -13,6 +13,7 @@ from typing import Optional
 
 from .math3 import Vec3
 from .bvh import BVH, ray_trace_bvh
+from . import native as _native
 from .map_loader import LOADER
 
 
@@ -66,6 +67,19 @@ class CollisionWorld:
         b = self._current()
         if b is None:
             return None
+        try:
+            if _native.available():
+                res = _native.trace_ray(b, start, end)
+                if res is not None:
+                    return res
+                # None от native - это либо реально нет попадания, либо
+                # внутренний сбой (вернёт None и при наличии геометрии).
+                # Проверяем: пустой луч/нет хита native -> None корректен;
+                # сбой индекса (get_index вернул None) откатываем в Python.
+                if _native.get_index(b) is not None:
+                    return None
+        except Exception:
+            pass
         return ray_trace_bvh(b, start, end)
 
     def valid(self):

@@ -4,14 +4,9 @@ import threading
 
 from ext.datatypes import *
 
-# ==================== Быстрый слой чтения ====================
-# Прямой ReadProcessMemory вместо pymem-обвязки: чтение - самое горячее
-# место (ESP-сканер, триггер, аим). Семантика: при СБОЕ RPM буфер
-# ОБНУЛЯЕТСЯ (ноль вместо ошибки, исключения нет) - верхние уровни
-# валидируют значения valid_ptr/falsy-чеками. Буферы переиспользуются
-# (thread-local, рендер и ридер ESP живут в одном процессе и не дерутся
-# за буфер), lookup kernel32 и argtypes настраиваются один раз.
-# Обнуление только в ветке сбоя: быстрый путь не платит memset.
+# --- Быстрый слой чтения ---
+# Прямой ReadProcessMemory вместо pymem-обвязки: чтение - самое горячее место (ESP-сканер,
+# триггер, аим).
 _k32 = ctypes.windll.kernel32
 _RPM = _k32.ReadProcessMemory
 _RPM.argtypes = (ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
@@ -37,17 +32,13 @@ def _tbuf(size):
 
 def _rpm_buf(handle, address, size):
     buf = _tbuf(size)
-    # 0 = полный сбой чтения (частичное чтение через границу недоступной
-    # страницы по MSDN тоже фейл). Без проверки буфер держал бы СТАРЫЕ
-    # данные прошлого чтения - "призраки" вместо нулей.
+    # 0 = полный сбой чтения (частичное чтение через границу недоступной страницы по MSDN тоже фейл).
     if not _RPM(handle, address, buf, size, None):
         ctypes.memset(buf, 0, size)
     return buf
 
 
-# Счётчик чтений памяти (для замеров оптимизации): каждый Read* увеличивает
-# его на 1. Нужен, чтобы измерить, сколько раз в секунду чит дёргает память
-# игры (CPU-метрика этого не показывает - фон съедается рендером).
+# Счётчик чтений памяти (для замеров оптимизации): каждый Read* увеличивает его на 1.
 _READ_COUNT = 0
 
 
@@ -108,8 +99,6 @@ class ProcMemHandler:
 
     @staticmethod
     def ReadString(proc, address, length):
-        global _READ_COUNT
-        _READ_COUNT += 1
         try:
             raw = ProcMemHandler.ReadBytes(proc, address, length)
             # Ищем конец строки (нулевой байт)
@@ -123,8 +112,6 @@ class ProcMemHandler:
 
     @staticmethod
     def ReadMatrix(proc, address):
-        global _READ_COUNT
-        _READ_COUNT += 1
         bytes_ = ProcMemHandler.ReadBytes(proc, address, 4 * 16)
         matrix = struct.unpack('16f', bytes_)
         matrix = Matrix([

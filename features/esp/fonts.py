@@ -2,10 +2,13 @@ import os
 from functions import fontpaths
 from functions import logutil
 import pyMeow as pme
+try:
+    from functions import textrender as _textrender
+except Exception:
+    _textrender = None
 
 _OVERLAY_FONT_PATH = None
 _OVERLAY_FONT_PROBED = False
-_OVERLAY_FONT_CACHE = {}
 
 _RAYLIB_FONT_ID = None
 _RAYLIB_FONT_ATTEMPTED = False
@@ -64,35 +67,24 @@ def _ensure_raylib_font():
     global _RAYLIB_FONT_ID, _RAYLIB_FONT_ATTEMPTED
     if _RAYLIB_FONT_ATTEMPTED:
         return _RAYLIB_FONT_ID
-    _RAYLIB_FONT_ATTEMPTED = True
     if not (hasattr(pme, "load_font") and hasattr(pme, "draw_font")):
+        _RAYLIB_FONT_ATTEMPTED = True
         return None
     font_path = _find_overlay_font()
     if not font_path:
+        _RAYLIB_FONT_ATTEMPTED = True
         return None
     try:
         pme.load_font(font_path, _RAYLIB_FONT_TARGET_ID)
         _RAYLIB_FONT_ID = _RAYLIB_FONT_TARGET_ID
+        _RAYLIB_FONT_ATTEMPTED = True
         logutil.debug(f"[esp] raylib font loaded: {font_path}")
     except Exception:
+        # Осечка load_font - не отключаем шрифт навсегда: флаг ставится
+        # только после успеха, следующий вызов попробует ещё раз.
         _RAYLIB_FONT_ID = None
     return _RAYLIB_FONT_ID
 
-def _get_overlay_font_handle(size: int = 16):
-    key = int(size)
-    if key in _OVERLAY_FONT_CACHE:
-        return _OVERLAY_FONT_CACHE[key]
-    font_path = _find_overlay_font()
-    if not font_path:
-        _OVERLAY_FONT_CACHE[key] = None
-        return None
-    try:
-        from features import spectator
-        handle = spectator.init_spec_font(pme, font_path=font_path, font_size=key)
-    except Exception:
-        handle = None
-    _OVERLAY_FONT_CACHE[key] = handle
-    return handle
 
 def draw_text(text, x, y, *, size, color):
     # Цвет: строки (hex) - парсим (фоллбэк белый: битый hex раньше убивал
@@ -107,32 +99,25 @@ def draw_text(text, x, y, *, size, color):
             col = pme.get_color("#FFFFFF")
     else:
         col = color
-    xi = int(round(x)); yi = int(round(y)); sz = max(10, int(round(size)))
+    xi = int(round(x)); yi = int(round(y)); sz = max(8, int(round(size)))
     s = str(text)
     # Не-ASCII (кириллица): pyMeow грузит raylib-шрифт только с ASCII-набором
     # глифов — без PIL кириллица деградирует в нижние подчёркивания
     # (проверено экспериментом 2025). Поэтому: рисуем текстурой через PIL
     # (он растеризует TTF целиком, со всей кириллицей), и лишь в самом
     # последнем случае — транслит, чтобы имя не пропало совсем.
-    if any(ord(ch) > 126 for ch in s):
-        try:
-            from functions import textrender
-            if textrender.draw_unicode(pme, s, xi, yi, sz, col):
-                return
-        except Exception:
-            pass
+    if not s.isascii():
+        if _textrender is not None:
+            try:
+                if _textrender.draw_unicode(pme, s, xi, yi, sz, col):
+                    return
+            except Exception:
+                pass
         s = _translit(s)
     font_id = _ensure_raylib_font()
     if font_id is not None:
         try:
             pme.draw_font(fontId=font_id, text=s, posX=xi, posY=yi, fontSize=sz, spacing=0, tint=col)
-            return
-        except Exception:
-            pass
-    font_handle = _get_overlay_font_handle(sz)
-    if font_handle:
-        try:
-            pme.draw_text(s, xi, yi, fontSize=sz, color=col, font=font_handle)
             return
         except Exception:
             pass

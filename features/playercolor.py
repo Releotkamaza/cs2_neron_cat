@@ -28,11 +28,11 @@ import time
 from functions import memfuncs
 
 
-# --- палитра (индекс m_iCompTeammateColor -> цвет) ---------------------------
+# --- палитра (индекс m_iCompTeammateColor -> цвет) ---
 NAMES = ("Blue", "Green", "Yellow", "Orange", "Purple")
 PALETTE = ("#89CEF5", "#009F81", "#F1E442", "#E6812B", "#BE2D97")
 
-# --- entity-list геометрия (та же, что в features/esp/core.py) --------------
+# --- entity-list геометрия (та же, что в features/esp/core.py) ---
 ENT_BUCKET_STEP = 0x8
 ENT_IDENTITY = 0x10
 ENT_STRIDE = 112
@@ -57,16 +57,6 @@ def color_hex(index):
         return None
     if 0 <= i < len(PALETTE):
         return PALETTE[i]
-    return None
-
-
-def color_name(index):
-    try:
-        i = int(index)
-    except Exception:
-        return None
-    if 0 <= i < len(NAMES):
-        return NAMES[i]
     return None
 
 
@@ -217,10 +207,3 @@ def rgb_for_pawn(proc, entity_list, pawn, o):
     if idx is None:
         return None
     return rgb_for_index(idx)
-
-
-def clear_cache():
-    """Сброс кэша (смена карты/матча)."""
-    global _scan_cache
-    _cache.clear()
-    _scan_cache = {"ts": 0.0, "map": {}}

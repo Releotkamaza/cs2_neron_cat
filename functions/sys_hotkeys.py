@@ -106,9 +106,14 @@ class SysHotkeyEngine:
         now = time.time()
         self._guard.update(Flags, now)
         if self._guard.muted(now):
-            # Идёт бинд: забываем предыдущее состояние клавиш, чтобы
-            # отпускание после бинда не дало ложный фронт.
-            self._prev.clear()
+            # Идёт бинд: фиксируем текущее состояние клавиш (а не clear()),
+            # чтобы удержание после бинда не дало ложный фронт.
+            for key, _action in self._keys:
+                try:
+                    code = int(local_opts.get(key, 0) or 0)
+                except Exception:
+                    code = 0
+                self._prev[key] = self._pressed(code) if code > 0 else False
             return []
         fired = []
         for key, action in self._keys:

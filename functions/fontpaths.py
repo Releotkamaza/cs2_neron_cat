@@ -26,7 +26,6 @@ def _fonts_dirs(anchors: Optional[Iterable[str]]) -> List[str]:
         dirs.append(os.path.join(anchor, "fonts"))
     cwd = os.getcwd()
     dirs.append(os.path.join(cwd, "fonts"))
-    dirs.append(cwd)
     return _unique_paths(dirs)
 
 def font_candidates(
@@ -56,4 +55,6 @@ def locate_font(
     for cand in font_candidates(font_filename, anchors):
         if os.path.exists(cand):
             return cand
-    return _any_font_in(_fonts_dirs(anchors))
+    dirs = [d for d in _fonts_dirs(anchors)
+            if os.path.basename(d).lower() == "fonts"]
+    return _any_font_in(dirs)
